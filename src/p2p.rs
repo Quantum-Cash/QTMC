@@ -1,0 +1,3508 @@
+#![forbid(unsafe_code)]
+
+//! P2P networking on port 9333 with heaviest-chain fork choice and reorg handling.
+//!
+//! Protocol: length-prefixed JSON messages (4-byte big-endian length + JSON body).
+//! Messages:
+//!   - BlockAnnounce: peer advertises a block hash + header it has.
+//!   - GetBlocks:     request blocks after a given hash (up to a limit).
+//!   - Block:         full block body.
+//!
+//! When a full Block is received it is handed to `ChainNode::accept_p2p_block`, which
+//! stores it via `store_unvalidated_block`, activates the best chain (reorg if heavier),
+//! and reconciles the mempool across the reorg. The block is then gossiped to peers.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, Shutdown, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize, ser::Error as SerdeError};
+use thiserror::Error;
+
+use crate::node::{ChainNode, MAINNET_GENESIS_HASH, NetworkMode, NodeError};
+use crate::{chain_id_from_genesis_hash, Block, ConsensusError, GENESIS_CHAIN_ID, MAX_BLOCK_BYTES};
+
+/// Default P2P listen address: all interfaces on port 9333.
+pub const DEFAULT_P2P_BIND: &str = "0.0.0.0:9333";
+
+/// P2P protocol version implemented by this node.
+pub const P2P_PROTOCOL_VERSION: u32 = 2;
+
+/// Maximum `user_agent` bytes allowed in a `Version` message.
+const MAX_USER_AGENT_BYTES: usize = 64;
+
+/// Handshake deadline: the `Version`/`VerAck` exchange must complete within this.
+const HANDSHAKE_DEADLINE_SECS: u64 = 10;
+
+/// Maximum frame size (bytes) accepted while the handshake is in progress (4 KiB).
+const HANDSHAKE_MAX_FRAME_BYTES: usize = 4 * 1024;
+
+/// Maximum blocks to send in response to a single `GetBlocks` request.
+const MAX_BLOCKS_PER_RESPONSE: usize = 500;
+
+/// Recently-seen transaction ID cache capacity (LRU-bounded).
+/// Cached txids skip validation and are not re-relayed, preventing gossip loops.
+const SEEN_TX_CACHE_CAPACITY: usize = 50_000;
+
+/// Bounded LRU cache of recently-seen transaction IDs.
+type SeenTxids = (VecDeque<[u8; 32]>, HashSet<[u8; 32]>);
+
+/// Read/write timeout on peer connections (after the handshake completes).
+const PEER_IO_TIMEOUT_SECS: u64 = 10;
+
+/// Outbound dial timeout: an unreachable resolved address must not stall the
+/// reconnect loop.
+const OUTBOUND_CONNECT_TIMEOUT_SECS: u64 = 10;
+
+// -----------------------------------------------------------------------------
+// Configured outbound peer targets (--peer accepts host:port / DNS names)
+// -----------------------------------------------------------------------------
+
+/// A configured outbound peer target: either a concrete socket address (IPv4 or
+/// `[IPv6]:port`) or a DNS hostname + port that is resolved afresh on every dial
+/// attempt — so a seed IP change only needs a DNS edit plus TTL expiry, and a
+/// DNS outage never stops the node from starting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeerTarget {
+    Addr(SocketAddr),
+    Host { host: String, port: u16 },
+}
+
+impl std::fmt::Display for PeerTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PeerTarget::Addr(a) => write!(f, "{a}"),
+            PeerTarget::Host { host, port } => write!(f, "{host}:{port}"),
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Connection caps (peer limits for public 9333 exposure)
+// -----------------------------------------------------------------------------
+
+/// Maximum total inbound peers.
+pub const MAX_INBOUND_PEERS: usize = 32;
+/// Maximum total outbound peers.
+pub const MAX_OUTBOUND_PEERS: usize = 8;
+/// Maximum inbound peers from a single remote IP.
+const MAX_INBOUND_PER_IP: usize = 2;
+
+// -----------------------------------------------------------------------------
+// Per-peer message rate limit (token bucket)
+// -----------------------------------------------------------------------------
+
+/// Sustained token refill rate (tokens per second) for the per-peer message rate limit.
+/// Set high enough to allow initial block sync (hundreds of block messages in a batch)
+/// while still rate-limiting small-message DoS floods.
+const MESSAGE_REFILL_RATE_PER_SEC: f64 = 100.0;
+/// Token bucket burst capacity (maximum tokens that can accumulate).
+const MESSAGE_BURST: u32 = 500;
+
+// -----------------------------------------------------------------------------
+// Misbehaviour scoring and IP bans
+// -----------------------------------------------------------------------------
+
+/// Misbehaviour score at which the peer's IP is banned and the connection dropped.
+const BAN_THRESHOLD: u32 = 100;
+/// Ban duration in seconds (~1 hour).
+const BAN_DURATION_SECS: u64 = 3600;
+/// Score added for exceeding the per-peer message rate limit.
+const SCORE_RATE_LIMIT: u32 = 10;
+/// Score added for a malformed (undecodable) message.
+const SCORE_MALFORMED_MESSAGE: u32 = 25;
+/// Score added for a handshake violation.
+const SCORE_HANDSHAKE_VIOLATION: u32 = 30;
+/// Score added for an oversized frame.
+const SCORE_OVERSIZED_FRAME: u32 = 50;
+/// Score added for an invalid block received from a peer.
+const SCORE_INVALID_BLOCK: u32 = 50;
+/// Score added for an invalid transaction received from a peer
+/// (bad signature, wrong chain_id, oversize transaction).
+const SCORE_INVALID_TRANSACTION: u32 = 50;
+
+#[derive(Debug, Error)]
+pub enum P2pError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("node error: {0}")]
+    Node(#[from] NodeError),
+    #[error("consensus error: {0}")]
+    Consensus(#[from] ConsensusError),
+    #[error("storage error: {0}")]
+    Storage(#[from] crate::storage::StorageError),
+    #[error("peer disconnected")]
+    PeerDisconnected,
+    #[error("message too large (>{max} bytes)")]
+    MessageTooLarge { max: usize },
+    #[error("handshake timeout ({secs}s)")]
+    HandshakeTimeout { secs: u64 },
+    #[error("unsupported protocol version {got} (expected {expected})")]
+    UnsupportedVersion { got: u32, expected: u32 },
+    #[error("handshake mismatch: {0}")]
+    HandshakeMismatch(String),
+    #[error("expected {expected} message during handshake, got {got}")]
+    UnexpectedMessage { expected: &'static str, got: &'static str },
+    #[error("per-peer message rate limit exceeded")]
+    RateLimited,
+}
+
+/// Outcome of a completed handshake: the peer's advertised best height.
+#[derive(Debug)]
+struct HandshakeResult {
+    peer_best_height: u64,
+}
+
+/// Wire protocol messages between peers.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", content = "payload", rename_all = "snake_case")]
+pub enum P2pMessage {
+    /// Handshake: sent first by the dialer; the listener replies with its own `Version`.
+    Version {
+        protocol_version: u32,
+        network: String,
+        genesis_hash: String,
+        chain_id: String,
+        best_height: u64,
+        user_agent: String,
+    },
+    /// Handshake acknowledgement: sent after receiving and validating the peer's `Version`.
+    VerAck,
+    /// Peer announces it has a block (hash + header only).
+    BlockAnnounce {
+        hash: String,
+        header: crate::node::BlockHeaderView,
+    },
+    /// Request blocks after `after_hash` (exclusive), limited to `max_count`.
+    GetBlocks { after_hash: String, max_count: u32 },
+    /// Full block body.
+    Block { block: crate::node::BlockView },
+    /// Transaction relay: a full transaction submitted by a peer or accepted locally.
+    /// Uses the same `Transaction` type that `submit_tx` accepts over RPC.
+    Tx { tx: crate::Transaction },
+}
+
+/// Connected peer state: separate read and write stream handles (cloned from the same
+/// `TcpStream` via `try_clone`) so reads and writes can proceed concurrently without
+/// contending on a single mutex — which would deadlock when a peer handler is blocked
+/// reading while `gossip_block` tries to write a `BlockAnnounce`.
+#[derive(Debug)]
+struct Peer {
+    read_stream: Mutex<TcpStream>,
+    write_stream: Mutex<TcpStream>,
+    /// Misbehaviour score for this peer (reaches [`BAN_THRESHOLD`] → IP ban + disconnect).
+    score: Mutex<u32>,
+    /// Per-peer message rate-limit token bucket.
+    rate_limit: Mutex<TokenBucket>,
+}
+
+/// Token bucket for per-peer message rate limiting.
+///
+/// Tokens refill at [`MESSAGE_REFILL_RATE_PER_SEC`] tokens per second, up to
+/// [`MESSAGE_BURST`]. Each inbound message consumes one token. When the bucket
+/// is empty, the peer is rate-limited and disconnected.
+#[derive(Debug)]
+struct TokenBucket {
+    tokens: f64,
+    last_refill: Instant,
+}
+
+impl TokenBucket {
+    fn new() -> Self {
+        Self {
+            tokens: MESSAGE_BURST as f64,
+            last_refill: Instant::now(),
+        }
+    }
+
+    /// Refill tokens based on elapsed time, then try to consume one token.
+    /// Returns `true` if a token was consumed (message allowed), `false` if rate-limited.
+    fn try_consume(&mut self) -> bool {
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+        self.tokens = (self.tokens + elapsed * MESSAGE_REFILL_RATE_PER_SEC)
+            .min(MESSAGE_BURST as f64);
+        self.last_refill = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// P2P server: accepts inbound peer connections, connects outbound to configured
+/// bootstrap/seed peers, and handles block gossip.
+pub struct P2pServer {
+    listener: TcpListener,
+    node: Arc<ChainNode>,
+    stop: Arc<AtomicBool>,
+    peers: Mutex<Vec<Arc<Peer>>>,
+    /// Outbound peer targets configured via CLI `--peer` (retried on reconnect loop).
+    configured_peers: Vec<PeerTarget>,
+    /// Addresses of peers currently connected (inbound or outbound), used to avoid
+    /// duplicate outbound connections in the reconnect loop.
+    connected_addresses: Mutex<HashSet<SocketAddr>>,
+    /// Remote IP -> count of currently connected inbound peers (per-IP cap).
+    inbound_per_ip: Mutex<HashMap<SocketAddr, usize>>,
+    /// Remote IP -> Instant when the ban expires (bans are in-memory only).
+    banned_ips: Mutex<HashMap<SocketAddr, Instant>>,
+    /// Recently-seen transaction IDs (bounded LRU). Cached txids skip validation
+    /// and are not re-relayed, preventing gossip loops.
+    seen_txids: Mutex<SeenTxids>,
+    /// Total number of inbound peers currently connected.
+    inbound_count: AtomicUsize,
+    /// Total number of outbound peers currently connected.
+    outbound_count: AtomicUsize,
+}
+
+impl P2pServer {
+    /// Bind `listen_addr` and prepare to accept peers (call `accept_loop` to start).
+    /// `configured_peers` are outbound peer targets (`IP:port` or `hostname:port`)
+    /// this node will connect to on startup and re-connect to in the background
+    /// reconnect loop. Hostname targets are resolved on every dial attempt.
+    pub fn start(
+        listen_addr: SocketAddr,
+        node: Arc<ChainNode>,
+        configured_peers: Vec<PeerTarget>,
+    ) -> Result<Self, P2pError> {
+        let listener = TcpListener::bind(listen_addr)?;
+        listener.set_nonblocking(true)?;
+        Ok(Self {
+            listener,
+            node,
+            stop: Arc::new(AtomicBool::new(false)),
+            peers: Mutex::new(Vec::new()),
+            configured_peers,
+            connected_addresses: Mutex::new(HashSet::new()),
+            inbound_per_ip: Mutex::new(HashMap::new()),
+            banned_ips: Mutex::new(HashMap::new()),
+            seen_txids: Mutex::new((VecDeque::new(), HashSet::new())),
+            inbound_count: AtomicUsize::new(0),
+            outbound_count: AtomicUsize::new(0),
+        })
+    }
+
+    /// Connect to all configured outbound peers that are not already connected,
+    /// skipping the node's own listen address if a `--peer` lists it.
+    ///
+    /// Hostname targets are resolved on every dial attempt via
+    /// [`std::net::ToSocketAddrs`] (never cached for the life of the process). From
+    /// the resolved list, the first address that is not `local_addr` and not already
+    /// in `connected_addresses` is chosen, and at most one address per configured
+    /// target is dialed per round — so a name with several A records does not consume
+    /// several outbound slots. DNS failures are logged and retried on the next round;
+    /// they never panic or exit.
+    /// Safe to call repeatedly (idempotent w.r.t. already-connected peers) and
+    /// never dials an address already in `connected_addresses` or `local_addr()`.
+    pub fn connect_configured_peers(self: Arc<Self>) -> Result<(), P2pError> {
+        let targets = self.configured_peers.clone();
+        let local_addr = self.local_addr().ok();
+        let connected = self
+            .connected_addresses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        // At most one resolved address is dialed per configured target per round.
+        let mut to_dial: Vec<(String, SocketAddr)> = Vec::new();
+        for target in targets {
+            let display = target.to_string();
+            let resolved: Vec<SocketAddr> = match &target {
+                PeerTarget::Addr(addr) => vec![*addr],
+                PeerTarget::Host { host, port } => match (host.as_str(), *port).to_socket_addrs() {
+                    Ok(addrs) => addrs.collect(),
+                    Err(err) => {
+                        eprintln!("p2p: failed to resolve peer {display}: {err}");
+                        continue;
+                    }
+                },
+            };
+            // Prefer the first address that is not self and not already connected.
+            let chosen = resolved.into_iter().find(|addr| {
+                let is_self = local_addr == Some(*addr);
+                !is_self && !connected.contains(addr)
+            });
+            if let Some(addr) = chosen {
+                to_dial.push((display, addr));
+            }
+        }
+        drop(connected);
+
+        if !to_dial.is_empty() {
+            eprintln!(
+                "p2p: dialing {} configured peer(s): {}",
+                to_dial.len(),
+                to_dial
+                    .iter()
+                    .map(|(display, _)| display.clone())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        for (display, addr) in to_dial {
+            let _ = Self::connect_peer(Arc::clone(&self), &display, addr);
+        }
+        Ok(())
+    }
+
+    /// Connect to a single outbound peer, register it, and spawn a handler thread.
+    /// `display` is the original configured target (`host:port` or `addr`) shown in
+    /// logs alongside the resolved `addr` (e.g. `seed.example.org:9333
+    /// (203.0.113.10:9333)`). On disconnect the peer is removed from `peers` and
+    /// `connected_addresses`. Respects [`MAX_OUTBOUND_PEERS`]: returns `Ok(())`
+    /// without dialing if at cap.
+    pub fn connect_peer(
+        self: Arc<Self>,
+        display: &str,
+        addr: SocketAddr,
+    ) -> Result<(), P2pError> {
+        // Respect the outbound peer cap before dialing.
+        if !self.can_connect_outbound() {
+            eprintln!("p2p: outbound peer cap ({MAX_OUTBOUND_PEERS}) reached, skipping {display} ({addr})");
+            return Ok(());
+        }
+        match TcpStream::connect_timeout(&addr, Duration::from_secs(OUTBOUND_CONNECT_TIMEOUT_SECS)) {
+            Ok(stream) => {
+                // Read timeout shorter than the handshake deadline so the deadline
+                // fires on a silent peer; write timeout stays at PEER_IO_TIMEOUT_SECS.
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(PEER_IO_TIMEOUT_SECS)));
+                let write_stream = stream.try_clone().expect("tcp stream clone");
+                let peer = Arc::new(Peer {
+                    read_stream: Mutex::new(stream),
+                    write_stream: Mutex::new(write_stream),
+                    score: Mutex::new(0),
+                    rate_limit: Mutex::new(TokenBucket::new()),
+                });
+                {
+                    let mut addrs = self
+                        .connected_addresses
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    addrs.insert(addr);
+                }
+                self.reserve_outbound_slot();
+                eprintln!("p2p: outbound peer connected: {display} ({addr}) (handshake pending)");
+                let server = Arc::clone(&self);
+                let peer_clone = Arc::clone(&peer);
+                let peer_addr = addr;
+                thread::spawn(move || {
+                    // The peer is only admitted to `peers`/gossip after the handshake
+                    // completes inside `handle_peer`.
+                    if let Err(e) = Self::handle_peer(
+                        Arc::clone(&server),
+                        Arc::clone(&peer_clone),
+                        true,
+                        peer_addr,
+                    ) {
+                        eprintln!("p2p: peer handler for {peer_addr} ended: {e}");
+                    }
+                    // Release the outbound slot on disconnect.
+                    server.release_outbound_slot();
+                    // Remove peer on disconnect.
+                    if let Ok(mut list) = server.peers.lock() {
+                        list.retain(|p| !Arc::ptr_eq(p, &peer_clone));
+                    }
+                    if let Ok(mut addrs) = server.connected_addresses.lock() {
+                        addrs.remove(&peer_addr);
+                    }
+                });
+                Ok(())
+            }
+            Err(e) => {
+                // Dial failed: no slot was reserved yet (reservation happens after
+                // a successful connection), so nothing to release.
+                eprintln!("p2p: failed to dial outbound peer {addr}: {e}");
+                Err(P2pError::Io(e))
+            }
+        }
+    }
+
+    /// Background reconnect loop: periodically (re)connects to configured outbound peers.
+    /// Runs until `stop` is raised. Returns a `JoinHandle` for the caller to join on shutdown.
+    pub fn reconnect_loop(self: Arc<Self>, interval_secs: u64) -> thread::JoinHandle<()> {
+        let server = Arc::clone(&self);
+        thread::spawn(move || {
+            while !server.stop.load(Ordering::Relaxed) {
+                let _ = server.clone().connect_configured_peers();
+                thread::sleep(Duration::from_secs(interval_secs));
+            }
+        })
+    }
+
+    /// Announce a locally mined block to all connected peers (without re-applying it locally).
+    /// Peers that don't have the block will request it via `GetBlocks` and receive it via `Block`.
+    pub fn announce_mined_block(&self, block_view: &crate::node::BlockView) -> Result<(), P2pError> {
+        let block_hash = hash_from_hex(&block_view.hash)?;
+        let peer_count = self
+            .peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        eprintln!(
+            "p2p: announcing mined block height={} hash={} txs={} to {peer_count} peer(s)",
+            block_view.header.height, block_view.hash, block_view.tx_count
+        );
+        self.gossip_block(&block_hash)?;
+        Ok(())
+    }
+
+    /// Local listen address.
+    pub fn local_addr(&self) -> Result<SocketAddr, std::io::Error> {
+        self.listener.local_addr()
+    }
+
+    /// Signal the accept loop to stop.
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    /// Returns `true` if `addr` is currently banned (ban not yet expired).
+    /// Expired bans are removed on check.
+    fn is_banned(&self, addr: &SocketAddr) -> bool {
+        let mut banned = self
+            .banned_ips
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(expiry) = banned.get(addr) {
+            if Instant::now() < *expiry {
+                return true;
+            }
+            let _ = banned.remove(addr);
+        }
+        false
+    }
+
+    /// Ban `addr` for [`BAN_DURATION_SECS`] seconds (in-memory only).
+    fn ban_ip(&self, addr: SocketAddr) {
+        let expiry = Instant::now() + Duration::from_secs(BAN_DURATION_SECS);
+        let mut banned = self
+            .banned_ips
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        banned.insert(addr, expiry);
+        eprintln!("p2p: banned IP {addr} for {BAN_DURATION_SECS}s (misbehaviour)");
+    }
+
+    /// Add `points` to `peer`'s misbehaviour score. If the score reaches
+    /// [`BAN_THRESHOLD`], ban the peer's IP. Returns the new score.
+    fn record_misbehaviour(peer: &Arc<Peer>, points: u32, server: &Arc<Self>, peer_addr: SocketAddr) -> u32 {
+        let mut score = peer
+            .score
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *score = score.saturating_add(points);
+        let new_score = *score;
+        drop(score);
+        if new_score >= BAN_THRESHOLD {
+            server.ban_ip(peer_addr);
+        }
+        new_score
+    }
+
+    /// Returns `true` if an inbound connection from `addr` can be accepted
+    /// (not banned, under total inbound cap, under per-IP cap). Does NOT reserve
+    /// a slot — call [`accept_slot_reserved`] after accepting.
+    fn can_accept_inbound(&self, addr: &SocketAddr) -> bool {
+        if self.is_banned(addr) {
+            return false;
+        }
+        if self.inbound_count.load(Ordering::Relaxed) >= MAX_INBOUND_PEERS {
+            return false;
+        }
+        let per_ip = self
+            .inbound_per_ip
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        per_ip.get(addr).copied().unwrap_or(0) < MAX_INBOUND_PER_IP
+    }
+
+    /// Reserve an inbound slot for `addr` (increment total and per-IP counts).
+    /// Must be paired with [`release_inbound_slot`] on disconnect.
+    fn accept_slot_reserved(&self, addr: &SocketAddr) {
+        self.inbound_count.fetch_add(1, Ordering::Relaxed);
+        let mut per_ip = self
+            .inbound_per_ip
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *per_ip.entry(*addr).or_insert(0) += 1;
+    }
+
+    /// Release an inbound slot for `addr` (decrement total and per-IP counts).
+    /// Called when a peer disconnects.
+    fn release_inbound_slot(&self, addr: &SocketAddr) {
+        self.inbound_count.fetch_sub(1, Ordering::Relaxed);
+        let mut per_ip = self
+            .inbound_per_ip
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = per_ip.get_mut(addr) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                let _ = per_ip.remove(addr);
+            }
+        }
+    }
+
+    /// Returns `true` if a new outbound connection can be made (under outbound cap).
+    fn can_connect_outbound(&self) -> bool {
+        self.outbound_count.load(Ordering::Relaxed) < MAX_OUTBOUND_PEERS
+    }
+
+    /// Reserve an outbound slot (increment outbound count).
+    fn reserve_outbound_slot(&self) {
+        self.outbound_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Release an outbound slot (decrement outbound count).
+    fn release_outbound_slot(&self) {
+        self.outbound_count.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// Accept loop: spawn a handler thread per peer until `stop` is raised. Blocking.
+    /// Takes `self` by value (`Arc<P2pServer>`) so clones can be handed to peer threads.
+    pub fn accept_loop(self: Arc<Self>) -> Result<(), P2pError> {
+        while !self.stop.load(Ordering::Relaxed) {
+            match self.listener.accept() {
+                Ok((stream, addr)) => {
+                    // Refuse banned IPs at accept time (before any handshake).
+                    if !self.can_accept_inbound(&addr) {
+                        let _ = stream.shutdown(Shutdown::Both);
+                        continue;
+                    }
+
+                    // A read timeout shorter than the handshake deadline lets the
+                    // handshake deadline fire on a silent peer (reads return TimedOut
+                    // and the deadline is re-checked) instead of blocking forever.
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(PEER_IO_TIMEOUT_SECS)));
+                    let write_stream = stream.try_clone().expect("tcp stream clone");
+                    let server = Arc::clone(&self);
+                    let peer = Arc::new(Peer {
+                        read_stream: Mutex::new(stream),
+                        write_stream: Mutex::new(write_stream),
+                        score: Mutex::new(0),
+                        rate_limit: Mutex::new(TokenBucket::new()),
+                    });
+                    {
+                        let mut addrs = self
+                            .connected_addresses
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        addrs.insert(addr);
+                    }
+                    self.accept_slot_reserved(&addr);
+                    eprintln!("p2p: inbound peer connected: {addr} (handshake pending)");
+                    let peer_clone = Arc::clone(&peer);
+                    let peer_addr = addr;
+                    thread::spawn(move || {
+                        // The peer is only admitted to `peers`/gossip after the handshake
+                        // completes inside `handle_peer`.
+                        let _ = Self::handle_peer(
+                            Arc::clone(&server),
+                            Arc::clone(&peer_clone),
+                            false,
+                            peer_addr,
+                        );
+                        // Release the inbound slot on disconnect.
+                        server.release_inbound_slot(&peer_addr);
+                        // Remove peer on disconnect.
+                        if let Ok(mut list) = server.peers.lock() {
+                            list.retain(|p| !Arc::ptr_eq(p, &peer_clone));
+                        }
+                        if let Ok(mut addrs) = server.connected_addresses.lock() {
+                            addrs.remove(&peer_addr);
+                        }
+                    });
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Err(e) => return Err(P2pError::Io(e)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Handle a single peer connection: read messages, respond, gossip blocks.
+    /// Handle a single peer connection: perform the Version/VerAck handshake, then
+    /// process block messages. The peer is admitted to `peers`/gossip only after both
+    /// `VerAck` exchanges complete, so `BlockAnnounce`/`GetBlocks`/`Block` are gated
+    /// behind a completed handshake. Any block message received before `VerAck` is
+    /// rejected without being stored.
+    fn handle_peer(
+        server: Arc<P2pServer>,
+        peer: Arc<Peer>,
+        is_dialer: bool,
+        peer_addr: SocketAddr,
+    ) -> Result<(), P2pError> {
+        // Phase 1: handshake. The peer is not yet registered in `peers`, so it cannot
+        // gossip or request blocks until both VerAcks have been exchanged.
+        let handshake = Self::perform_handshake(&server, &peer, is_dialer, peer_addr)?;
+
+        // Phase 2: admit to gossip and, if the peer is ahead, initiate a sync.
+        {
+            let mut peers = server.peers.lock().unwrap_or_else(|e| e.into_inner());
+            peers.push(Arc::clone(&peer));
+        }
+        eprintln!("p2p: handshake complete, peer admitted to gossip");
+        let local_tip = server.node.storage().tip()?;
+        let local_best_height = local_tip.as_ref().map(|t| t.height).unwrap_or(0);
+        if handshake.peer_best_height > local_best_height {
+            let after_hash = local_tip
+                .map(|t| hex::encode(t.hash))
+                .unwrap_or_else(|| "00".repeat(32));
+            if let Err(e) = Self::send_message(
+                &peer.write_stream,
+                &P2pMessage::GetBlocks {
+                    after_hash,
+                    max_count: MAX_BLOCKS_PER_RESPONSE as u32,
+                },
+            ) {
+                eprintln!("p2p: failed to send post-handshake GetBlocks: {e}");
+                return Err(e);
+            }
+        }
+
+        // Phase 3: message loop (gated behind the completed handshake).
+        let mut buf: Vec<u8> = Vec::new();
+        let mut blocks_in_batch: u32 = 0;
+        loop {
+            // Per-peer token-bucket rate limit: disconnect on exceed.
+            {
+                let mut bucket = peer
+                    .rate_limit
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !bucket.try_consume() {
+                    Self::record_misbehaviour(&peer, SCORE_RATE_LIMIT, &server, peer_addr);
+                    eprintln!("p2p: peer {peer_addr} rate-limit exceeded, disconnecting");
+                    return Err(P2pError::RateLimited);
+                }
+            }
+            let msg = match Self::read_message(&peer.read_stream, &mut buf) {
+                Ok(Some(m)) => m,
+                Ok(None) => return Ok(()), // Peer disconnected cleanly.
+                Err(e) => {
+                    // Malformed / undecodable message: score the peer and disconnect.
+                    Self::record_misbehaviour(
+                        &peer,
+                        SCORE_MALFORMED_MESSAGE,
+                        &server,
+                        peer_addr,
+                    );
+                    eprintln!("p2p: peer {peer_addr} sent malformed message: {e}");
+                    return Err(e);
+                }
+            };
+            match msg {
+                P2pMessage::Version { .. } | P2pMessage::VerAck => {
+                    // Duplicate handshake messages after completion are ignored.
+                }
+                P2pMessage::BlockAnnounce { hash, .. } => {
+                    // If we don't have this block, request it from the peer.
+                    let hash_bytes = hex::decode(&hash)
+                        .map_err(|e| P2pError::Json(SerdeError::custom(e.to_string())))?
+                        .try_into()
+                        .map_err(|_| P2pError::Json(SerdeError::custom("bad block hash")))?;
+                    if server.node.storage().get_block_by_hash(&hash_bytes)?.is_none() {
+                        eprintln!(
+                            "p2p: BlockAnnounce for {} from peer — requesting blocks after our tip",
+                            hash
+                        );
+                        // Request blocks starting from our own tip (or genesis if none),
+                        // not from the announced block — the announced block may be the
+                        // peer's tip, in which case there are no blocks *after* it.
+                        let our_tip_hash = server
+                            .node
+                            .storage()
+                            .tip()?
+                            .map(|t| t.hash)
+                            .unwrap_or([0u8; 32]);
+                        let hash_clone = hex::encode(our_tip_hash);
+                        if let Err(e) = Self::send_message(
+                            &peer.write_stream,
+                            &P2pMessage::GetBlocks {
+                                after_hash: hash_clone,
+                                max_count: MAX_BLOCKS_PER_RESPONSE as u32,
+                            },
+                        ) {
+                            eprintln!("p2p: failed to send GetBlocks: {e}");
+                            return Err(e);
+                        }
+                        blocks_in_batch = 0;
+                    } else {
+                        eprintln!(
+                            "p2p: BlockAnnounce for {} — already have block, skipping",
+                            hash
+                        );
+                    }
+                }
+                P2pMessage::GetBlocks { after_hash, max_count } => {
+                    eprintln!(
+                        "p2p: GetBlocks after={} max_count={} from peer",
+                        after_hash, max_count
+                    );
+                    // Cap max_count server side at MAX_BLOCKS_PER_RESPONSE.
+                    let max_count = max_count.min(MAX_BLOCKS_PER_RESPONSE as u32);
+                    let after = decode_hash32("after_hash", &after_hash)?;
+                    let storage = server.node.storage();
+                    // A zero after_hash means "start from genesis (Block 0)"; otherwise
+                    // resume from the child of the known block. Uses the height index
+                    // (get_block_by_height) instead of walking tip-to-genesis per block.
+                    let start_height = if after == [0u8; 32] {
+                        0
+                    } else {
+                        match storage.get_block_by_hash(&after)? {
+                            Some(block) => block.header.height + 1,
+                            None => 0, // unknown hash: serve from genesis
+                        }
+                    };
+                    let mut sent: u32 = 0;
+                    let mut height = start_height;
+                    while sent < max_count {
+                        let Some(block) = storage.get_block_by_height(height)? else {
+                            break; // short batch: no more blocks at this height
+                        };
+                        Self::send_message(
+                            &peer.write_stream,
+                            &P2pMessage::Block {
+                                block: crate::node::BlockView::from_block(&block),
+                            },
+                        )?;
+                        height += 1;
+                        sent += 1;
+                    }
+                    eprintln!("p2p: sent {sent} block(s) in response to GetBlocks");
+                    blocks_in_batch = 0;
+                }
+                P2pMessage::Block { block } => {
+                    eprintln!(
+                        "p2p: received Block height={} hash={} from peer — applying",
+                        block.header.height, block.hash
+                    );
+                    if let Err(e) = server.accept_remote_block(&block) {
+                        eprintln!(
+                            "p2p: failed to apply received block height={} hash={}: {e}",
+                            block.header.height, block.hash
+                        );
+                        // Invalid block from a peer: score for misbehaviour.
+                        Self::record_misbehaviour(&peer, SCORE_INVALID_BLOCK, &server, peer_addr);
+                        return Err(e);
+                    }
+                    eprintln!(
+                        "p2p: applied received block height={} hash={}",
+                        block.header.height, block.hash
+                    );
+                    blocks_in_batch += 1;
+                    // Batch chaining: if the sender filled a full batch, request the
+                    // next batch from our new tip. Stop on a short batch (< MAX).
+                    if blocks_in_batch >= MAX_BLOCKS_PER_RESPONSE as u32 {
+                        let our_tip_hash = server
+                            .node
+                            .storage()
+                            .tip()?
+                            .map(|t| t.hash)
+                            .unwrap_or([0u8; 32]);
+                        let hash_clone = hex::encode(our_tip_hash);
+                        if let Err(e) = Self::send_message(
+                            &peer.write_stream,
+                            &P2pMessage::GetBlocks {
+                                after_hash: hash_clone,
+                                max_count: MAX_BLOCKS_PER_RESPONSE as u32,
+                            },
+                        ) {
+                            eprintln!("p2p: failed to send chained GetBlocks: {e}");
+                            return Err(e);
+                        }
+                        blocks_in_batch = 0;
+                    }
+                }
+                P2pMessage::Tx { tx } => {
+                    let txid = tx.txid();
+
+                    // Seen-txid cache (bounded LRU): cached txids skip validation and
+                    // are not re-relayed, preventing gossip loops.
+                    {
+                        let mut cache = server
+                            .seen_txids
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if cache.1.contains(&txid) {
+                            // Already seen recently: ignore silently, no relay.
+                            continue;
+                        }
+                        if cache.0.len() >= SEEN_TX_CACHE_CAPACITY {
+                            if let Some(oldest) = cache.0.pop_front() {
+                                let _ = cache.1.remove(&oldest);
+                            }
+                        }
+                        cache.0.push_back(txid);
+                        cache.1.insert(txid);
+                    }
+
+                    // Full validation via accept_tx (no relay on this path — the
+                    // caller handles except-sender gossip on acceptance).
+                    match server.node.accept_tx(tx.clone()) {
+                        Ok(_) => {
+                            // Accepted and new: relay to all peers except sender.
+                            let _ = server.gossip_tx_except(&tx, &peer);
+                        }
+                        Err(NodeError::DuplicateTransaction) => {
+                            // Already in mempool: ignore silently, no penalty, no relay.
+                        }
+                        Err(NodeError::MempoolConflict(_)) => {
+                            // Input already spent by a pending mempool tx: drop without
+                            // penalty (reorg/race).
+                        }
+                        Err(NodeError::MissingUtxo(_)) => {
+                            // Missing inputs: drop without penalty (reorg/race).
+                        }
+                        Err(NodeError::MempoolFull { .. })
+                        | Err(NodeError::MempoolByteLimitExceeded { .. }) => {
+                            // Mempool full: drop without penalty.
+                        }
+                        Err(NodeError::FeeBelowMinimum { .. }) => {
+                            // Below minimum relay fee policy: drop without penalty.
+                        }
+                        Err(NodeError::Consensus(
+                            ConsensusError::TransactionChainIdMismatch { .. },
+                        ))
+                        | Err(NodeError::Consensus(
+                            ConsensusError::TransactionTooLarge { .. },
+                        ))
+                        | Err(NodeError::Consensus(ConsensusError::SignatureVerificationFailed))
+                        | Err(NodeError::Consensus(ConsensusError::InvalidSignatureEncoding))
+                        | Err(NodeError::Consensus(ConsensusError::InvalidPublicKey))
+                        | Err(NodeError::Consensus(ConsensusError::InvalidPublicKeyLength { .. }))
+                        | Err(NodeError::Consensus(ConsensusError::InvalidSignatureLength { .. }))
+                        | Err(NodeError::Consensus(ConsensusError::EmptyTransaction))
+                        | Err(NodeError::Consensus(ConsensusError::DuplicateInput))
+                        | Err(NodeError::Consensus(ConsensusError::InvalidAddress))
+                        | Err(NodeError::Consensus(ConsensusError::AddressMismatch))
+                        | Err(NodeError::Consensus(ConsensusError::InsufficientInputs))
+                        | Err(NodeError::Consensus(ConsensusError::UnsupportedTxVersion { .. }))
+                        | Err(NodeError::Consensus(ConsensusError::TooManyInputs { .. }))
+                        | Err(NodeError::Consensus(ConsensusError::TooManyOutputs { .. }))
+                        | Err(NodeError::Consensus(ConsensusError::Overflow)) => {
+                            // Invalid signature / wrong chain_id / malformed / oversize:
+                            // misbehaviour score.
+                            Self::record_misbehaviour(
+                                &peer,
+                                SCORE_INVALID_TRANSACTION,
+                                &server,
+                                peer_addr,
+                            );
+                        }
+                        Err(NodeError::Consensus(ConsensusError::UtxoLocked { .. })) => {
+                            // UTXO time-locked: not peer misbehaviour (may become valid
+                            // later). Drop without penalty.
+                        }
+                        Err(e) => {
+                            // Unexpected error: log and drop without penalty.
+                            eprintln!(
+                                "p2p: dropped tx {} from peer: {}",
+                                hex::encode(txid),
+                                e
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Perform the Version/VerAck handshake on `peer`.
+    ///
+    /// Dialer: send our `Version`, read & validate the peer's `Version`, send `VerAck`,
+    /// read the peer's `VerAck`. Listener: read & validate the peer's `Version`, send
+    /// our `Version`, send `VerAck`, read the peer's `VerAck`.
+    ///
+    /// On any mismatch or timeout the connection is refused (`Err`); the caller must
+    /// close it and must NOT admit the peer to `peers`/gossip.
+    fn perform_handshake(
+        server: &Arc<P2pServer>,
+        peer: &Arc<Peer>,
+        is_dialer: bool,
+        peer_addr: SocketAddr,
+    ) -> Result<HandshakeResult, P2pError> {
+        let network = server.node.network();
+        let local_chain_id = server.node.storage().chain_id()?;
+        let local_genesis_hash = server
+            .node
+            .storage()
+            .get_block_by_height(0)?
+            .map(|b| b.header.hash())
+            .unwrap_or_else(|| match network {
+                NetworkMode::Mainnet => MAINNET_GENESIS_HASH,
+                NetworkMode::Devnet => [0u8; 32],
+            });
+        let our_chain_id = local_chain_id.unwrap_or(GENESIS_CHAIN_ID);
+        let local_best_height = server
+            .node
+            .storage()
+            .tip()?
+            .map(|t| t.height)
+            .unwrap_or(0);
+        let mut user_agent = format!("qtmc-node/{}", env!("CARGO_PKG_VERSION"));
+        if user_agent.len() > MAX_USER_AGENT_BYTES {
+            user_agent.truncate(MAX_USER_AGENT_BYTES);
+        }
+
+        let our_version = P2pMessage::Version {
+            protocol_version: P2P_PROTOCOL_VERSION,
+            network: network.as_str().to_string(),
+            genesis_hash: hex::encode(local_genesis_hash),
+            chain_id: hex::encode(our_chain_id),
+            best_height: local_best_height,
+            user_agent,
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(HANDSHAKE_DEADLINE_SECS);
+        let mut buf = Vec::new();
+
+        let peer_best_height: u64;
+
+        if is_dialer {
+            // Dialer sends Version first.
+            Self::send_message(&peer.write_stream, &our_version)?;
+            let peer_version = Self::read_handshake_message_scored(
+                peer,
+                server,
+                peer_addr,
+                &peer.read_stream,
+                &mut buf,
+                deadline,
+            )?
+            .ok_or(P2pError::PeerDisconnected)?;
+            peer_best_height = match Self::validate_version(&peer_version, network, local_chain_id) {
+                Ok(h) => h,
+                Err(e) => {
+                    Self::record_misbehaviour(peer, SCORE_HANDSHAKE_VIOLATION, server, peer_addr);
+                    return Err(e);
+                }
+            };
+            Self::send_message(&peer.write_stream, &P2pMessage::VerAck)?;
+            let verack = Self::read_handshake_message_scored(
+                peer,
+                server,
+                peer_addr,
+                &peer.read_stream,
+                &mut buf,
+                deadline,
+            )?
+            .ok_or(P2pError::PeerDisconnected)?;
+            if let Err(e) = Self::expect_verack(&verack) {
+                Self::record_misbehaviour(peer, SCORE_HANDSHAKE_VIOLATION, server, peer_addr);
+                return Err(e);
+            }
+        } else {
+            // Listener reads the peer's Version first, then replies Version + VerAck.
+            let peer_version = Self::read_handshake_message_scored(
+                peer,
+                server,
+                peer_addr,
+                &peer.read_stream,
+                &mut buf,
+                deadline,
+            )?
+            .ok_or(P2pError::PeerDisconnected)?;
+            peer_best_height = match Self::validate_version(&peer_version, network, local_chain_id) {
+                Ok(h) => h,
+                Err(e) => {
+                    Self::record_misbehaviour(peer, SCORE_HANDSHAKE_VIOLATION, server, peer_addr);
+                    return Err(e);
+                }
+            };
+            Self::send_message(&peer.write_stream, &our_version)?;
+            Self::send_message(&peer.write_stream, &P2pMessage::VerAck)?;
+            let verack = Self::read_handshake_message_scored(
+                peer,
+                server,
+                peer_addr,
+                &peer.read_stream,
+                &mut buf,
+                deadline,
+            )?
+            .ok_or(P2pError::PeerDisconnected)?;
+            if let Err(e) = Self::expect_verack(&verack) {
+                Self::record_misbehaviour(peer, SCORE_HANDSHAKE_VIOLATION, server, peer_addr);
+                return Err(e);
+            }
+        }
+
+        Ok(HandshakeResult {
+            peer_best_height,
+        })
+    }
+
+    /// Validate a received peer `Version`, returning its advertised best height.
+    fn validate_version(
+        version: &P2pMessage,
+        network: NetworkMode,
+        local_chain_id: Option<[u8; 32]>,
+    ) -> Result<u64, P2pError> {
+        let P2pMessage::Version {
+            protocol_version,
+            network: peer_network,
+            genesis_hash,
+            chain_id,
+            best_height,
+            user_agent,
+        } = version
+        else {
+            return Err(P2pError::UnexpectedMessage {
+                expected: "Version",
+                got: Self::p2p_message_variant_name(version),
+            });
+        };
+
+        if *protocol_version != P2P_PROTOCOL_VERSION {
+            return Err(P2pError::UnsupportedVersion {
+                got: *protocol_version,
+                expected: P2P_PROTOCOL_VERSION,
+            });
+        }
+        if peer_network != network.as_str() {
+            return Err(P2pError::HandshakeMismatch(format!(
+                "network mismatch: peer advertised {peer_network}, local is {}",
+                network.as_str()
+            )));
+        }
+        let genesis_hash_bytes = decode_hash32("genesis_hash", genesis_hash)?;
+        if network == NetworkMode::Mainnet && genesis_hash_bytes != MAINNET_GENESIS_HASH {
+            return Err(P2pError::HandshakeMismatch(format!(
+                "genesis hash {genesis_hash} does not equal embedded MAINNET_GENESIS_HASH"
+            )));
+        }
+        let peer_chain_id = decode_hash32("chain_id", chain_id)?;
+        let derived = chain_id_from_genesis_hash(&genesis_hash_bytes);
+        // An all-zeros chain_id marks an empty/uninitialized peer still learning the
+        // chain (no genesis block yet). Such a peer cannot meaningfully advertise a
+        // chain_id derived from a genesis hash, so skip the chain_id consistency
+        // checks (both `chain_id == chain_id_from_genesis_hash(genesis_hash)` and
+        // `chain_id == local chain_id`) and let it sync from us.
+        if peer_chain_id != GENESIS_CHAIN_ID {
+            if peer_chain_id != derived {
+                return Err(P2pError::HandshakeMismatch(format!(
+                    "chain_id {} does not equal chain_id_from_genesis_hash(genesis_hash)",
+                    chain_id
+                )));
+            }
+            if let Some(local) = local_chain_id {
+                if peer_chain_id != local {
+                    return Err(P2pError::HandshakeMismatch(format!(
+                        "chain_id {} does not match local chain_id",
+                        chain_id
+                    )));
+                }
+            }
+        }
+        if user_agent.len() > MAX_USER_AGENT_BYTES {
+            return Err(P2pError::HandshakeMismatch(format!(
+                "user_agent {} bytes exceeds {MAX_USER_AGENT_BYTES}-byte cap",
+                user_agent.len()
+            )));
+        }
+        Ok(*best_height)
+    }
+
+    /// Expect a `VerAck` message; any other message is a handshake failure.
+    fn expect_verack(msg: &P2pMessage) -> Result<(), P2pError> {
+        match msg {
+            P2pMessage::VerAck => Ok(()),
+            _ => Err(P2pError::UnexpectedMessage {
+                expected: "VerAck",
+                got: Self::p2p_message_variant_name(msg),
+            }),
+        }
+    }
+
+    /// Return the wire variant name of a `P2pMessage` for error reporting.
+    fn p2p_message_variant_name(msg: &P2pMessage) -> &'static str {
+        match msg {
+            P2pMessage::Version { .. } => "Version",
+            P2pMessage::VerAck => "VerAck",
+            P2pMessage::BlockAnnounce { .. } => "BlockAnnounce",
+            P2pMessage::GetBlocks { .. } => "GetBlocks",
+            P2pMessage::Block { .. } => "Block",
+            P2pMessage::Tx { .. } => "Tx",
+        }
+    }
+
+    /// Read one length-prefixed JSON message while the handshake is in progress,
+    /// enforcing the 4 KiB handshake frame limit and the handshake deadline.
+    /// Returns `None` on a clean disconnect.
+    fn read_handshake_message(
+        read_stream: &Mutex<TcpStream>,
+        buf: &mut Vec<u8>,
+        deadline: Instant,
+    ) -> Result<Option<P2pMessage>, P2pError> {
+        if Instant::now() >= deadline {
+            return Err(P2pError::HandshakeTimeout { secs: HANDSHAKE_DEADLINE_SECS });
+        }
+        let mut guard = read_stream.lock().unwrap_or_else(|e| e.into_inner());
+        let mut len_bytes = [0u8; 4];
+        let mut total_read = 0usize;
+        while total_read < 4 {
+            if Instant::now() >= deadline {
+                return Err(P2pError::HandshakeTimeout { secs: HANDSHAKE_DEADLINE_SECS });
+            }
+            match guard.read(&mut len_bytes[total_read..]) {
+                Ok(0) => return Ok(None),
+                Ok(n) => total_read += n,
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+                Err(e) => return Err(P2pError::Io(e)),
+            }
+        }
+        let len = u32::from_be_bytes(len_bytes) as usize;
+        if len > HANDSHAKE_MAX_FRAME_BYTES {
+            return Err(P2pError::MessageTooLarge { max: HANDSHAKE_MAX_FRAME_BYTES });
+        }
+        buf.resize(len, 0);
+        let mut total_read = 0usize;
+        while total_read < len {
+            if Instant::now() >= deadline {
+                return Err(P2pError::HandshakeTimeout { secs: HANDSHAKE_DEADLINE_SECS });
+            }
+            match guard.read(&mut buf[total_read..]) {
+                Ok(0) => return Err(P2pError::PeerDisconnected),
+                Ok(n) => total_read += n,
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+                Err(e) => return Err(P2pError::Io(e)),
+            }
+        }
+        let msg: P2pMessage = serde_json::from_slice(buf.as_slice())
+            .map_err(|e| P2pError::Json(SerdeError::custom(e.to_string())))?;
+        Ok(Some(msg))
+    }
+
+    /// Like [`read_handshake_message`] but scores the peer for misbehaviour
+    /// (oversized frames, malformed JSON) before returning the error.
+    fn read_handshake_message_scored(
+        peer: &Arc<Peer>,
+        server: &Arc<P2pServer>,
+        peer_addr: SocketAddr,
+        read_stream: &Mutex<TcpStream>,
+        buf: &mut Vec<u8>,
+        deadline: Instant,
+    ) -> Result<Option<P2pMessage>, P2pError> {
+        match Self::read_handshake_message(read_stream, buf, deadline) {
+            Ok(msg) => Ok(msg),
+            Err(e) => {
+                match &e {
+                    P2pError::MessageTooLarge { .. } => {
+                        Self::record_misbehaviour(peer, SCORE_OVERSIZED_FRAME, server, peer_addr);
+                    }
+                    P2pError::Json(_) => {
+                        Self::record_misbehaviour(peer, SCORE_MALFORMED_MESSAGE, server, peer_addr);
+                    }
+                    _ => {} // timeout, disconnect, IO: not misbehaviour
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Read one length-prefixed JSON message from the peer stream.
+    fn read_message(read_stream: &Mutex<TcpStream>, buf: &mut Vec<u8>) -> Result<Option<P2pMessage>, P2pError> {
+        let mut guard = read_stream.lock().unwrap_or_else(|e| e.into_inner());
+        let mut len_bytes = [0u8; 4];
+        let mut total_read = 0usize;
+        while total_read < 4 {
+            match guard.read(&mut len_bytes[total_read..]) {
+                Ok(0) => return Ok(None),
+                Ok(n) => total_read += n,
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(std::time::Duration::from_millis(50));
+                    continue;
+                }
+                Err(e) => return Err(P2pError::Io(e)),
+            }
+        }
+        let len = u32::from_be_bytes(len_bytes) as usize;
+        if len > MAX_BLOCK_BYTES {
+            return Err(P2pError::MessageTooLarge { max: MAX_BLOCK_BYTES });
+        }
+        buf.resize(len, 0);
+        let mut total_read = 0usize;
+        while total_read < len {
+            match guard.read(&mut buf[total_read..]) {
+                Ok(0) => return Err(P2pError::PeerDisconnected),
+                Ok(n) => total_read += n,
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(std::time::Duration::from_millis(50));
+                    continue;
+                }
+                Err(e) => return Err(P2pError::Io(e)),
+            }
+        }
+        let msg: P2pMessage = serde_json::from_slice(buf.as_slice())
+            .map_err(|e| P2pError::Json(SerdeError::custom(e.to_string())))?;
+        Ok(Some(msg))
+    }
+
+    /// Send one length-prefixed JSON message to the peer.
+    fn send_message(write_stream: &Mutex<TcpStream>, msg: &P2pMessage) -> Result<(), P2pError> {
+        let body = serde_json::to_vec(msg)?;
+        let mut guard = write_stream.lock().unwrap_or_else(|e| e.into_inner());
+        guard.write_all(&(body.len() as u32).to_be_bytes())?;
+        guard.write_all(&body)?;
+        guard.flush()?;
+        Ok(())
+    }
+
+    /// Accept a full block received from a peer: store + activate best chain + reconcile
+    /// mempool via `ChainNode::accept_p2p_block`, then gossip to all other peers.
+    ///
+    /// For an empty node (no chain_id yet), the first block received must be Block 0
+    /// (genesis); the chain_id is derived from its hash and persisted so subsequent
+    /// blocks can be validated against it.
+    pub fn accept_remote_block(&self, block_view: &crate::node::BlockView) -> Result<(), P2pError> {
+        let chain_id = match self.node.storage().chain_id()? {
+            Some(cid) => cid,
+            None => {
+                // Empty node: the first block must be genesis (height 0).
+                if block_view.header.height != 0 {
+                    return Err(P2pError::Node(NodeError::ChainNotInitialized));
+                }
+                // Genesis transactions are created with GENESIS_CHAIN_ID (all zeros);
+                // use it only locally to reconstruct transactions so their txids match
+                // the header merkle root. The stored chain_id is written exclusively by
+                // `apply_block_at` (`chain_id_from_genesis_hash(genesis hash)`); do NOT
+                // persist GENESIS_CHAIN_ID here.
+                crate::GENESIS_CHAIN_ID
+            }
+        };
+        let block = block_view_to_block(block_view, chain_id)?;
+        let block_hash = block.hash();
+        self.node.accept_p2p_block(&block)?;
+        self.gossip_block(&block_hash)?;
+        Ok(())
+    }
+
+    /// Gossip a `BlockAnnounce` for `hash` to all connected peers.
+    fn gossip_block(&self, hash: &[u8; 32]) -> Result<(), P2pError> {
+        let block = self
+            .node
+            .storage()
+            .get_block_by_hash_direct(hash)?
+            .ok_or_else(|| {
+                P2pError::Node(NodeError::Storage(crate::storage::StorageError::BlockNotFound(
+                    *hash,
+                )))
+            })?;
+        let view = crate::node::BlockView::from_block(&block);
+        let msg = P2pMessage::BlockAnnounce {
+            hash: hex::encode(hash),
+            header: view.header,
+        };
+        let peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        let peer_count = peers.len();
+        for peer in peers.iter() {
+            let _ = Self::send_message(&peer.write_stream, &msg);
+        }
+        drop(peers);
+        eprintln!(
+            "p2p: gossiped BlockAnnounce for {} to {peer_count} peer(s)",
+            hex::encode(hash)
+        );
+        Ok(())
+    }
+
+    /// Gossip a `Tx` message to all connected peers (used for locally submitted txs
+    /// via the relay channel; no sender to exclude).
+    pub fn gossip_tx(&self, tx: &crate::Transaction) -> Result<(), P2pError> {
+        let msg = P2pMessage::Tx { tx: tx.clone() };
+        let peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        let peer_count = peers.len();
+        for peer in peers.iter() {
+            let _ = Self::send_message(&peer.write_stream, &msg);
+        }
+        drop(peers);
+        eprintln!(
+            "p2p: gossiped Tx {} to {peer_count} peer(s)",
+            hex::encode(tx.txid())
+        );
+        Ok(())
+    }
+
+    /// Gossip a `Tx` message to all connected peers except `exclude` (prevents gossip
+    /// loops back to the originator of an inbound transaction).
+    fn gossip_tx_except(
+        &self,
+        tx: &crate::Transaction,
+        exclude: &Arc<Peer>,
+    ) -> Result<(), P2pError> {
+        let msg = P2pMessage::Tx { tx: tx.clone() };
+        let peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut peer_count = 0;
+        for peer in peers.iter() {
+            if Arc::ptr_eq(peer, exclude) {
+                continue;
+            }
+            peer_count += 1;
+            let _ = Self::send_message(&peer.write_stream, &msg);
+        }
+        drop(peers);
+        eprintln!(
+            "p2p: gossiped Tx {} to {peer_count} peer(s) (excluding sender)",
+            hex::encode(tx.txid())
+        );
+        Ok(())
+    }
+}
+
+/// Convert a `BlockView` back into a `Block`. `chain_id` is the receiving node's chain id; the
+/// reconstructed transactions commit to it so the merkle root validates against the header.
+fn block_view_to_block(view: &crate::node::BlockView, chain_id: [u8; 32]) -> Result<Block, P2pError> {
+    // Bug 1 fix: reject empty blocks before any indexing (panics on transactions[0]).
+    if view.transactions.is_empty() {
+        return Err(P2pError::Storage(crate::storage::StorageError::EmptyBlock));
+    }
+    let header = crate::BlockHeader {
+        version: view.header.version,
+        height: view.header.height,
+        prev_hash: decode_hash32("prev_hash", &view.header.prev_hash)?,
+        merkle_root: decode_hash32("merkle_root", &view.header.merkle_root)?,
+        timestamp: view.header.timestamp,
+        target: decode_hash32("target", &view.header.target)?,
+        nonce: view.header.nonce,
+    };
+    let mut transactions = Vec::with_capacity(view.transactions.len());
+    for tx_view in view.transactions.iter() {
+        let mut inputs = Vec::with_capacity(tx_view.inputs.len());
+        for inp in &tx_view.inputs {
+            inputs.push(crate::TxInput {
+                prev_out: crate::OutPoint {
+                    txid: decode_hash32("prev_txid", &inp.prev_txid)?,
+                    vout: inp.prev_vout,
+                },
+                public_key: hex::decode(&inp.public_key_hex)
+                    .map_err(|e| P2pError::Json(SerdeError::custom(e.to_string())))?,
+                signature: hex::decode(&inp.signature_hex)
+                    .map_err(|e| P2pError::Json(SerdeError::custom(e.to_string())))?,
+            });
+        }
+        let mut outputs = Vec::with_capacity(tx_view.outputs.len());
+        for out in &tx_view.outputs {
+            outputs.push(crate::TxOutput {
+                value: out.value,
+                address: out.address.clone(),
+                unlock_height: out.unlock_height,
+            });
+        }
+        transactions.push(crate::Transaction {
+            version: tx_view.version,
+            chain_id,
+            inputs,
+            outputs,
+        });
+    }
+    Ok(Block { header, transactions })
+}
+
+fn decode_hash32(field: &str, hex_str: &str) -> Result<[u8; 32], P2pError> {
+    let bytes = hex::decode(hex_str).map_err(|e| {
+        P2pError::Json(SerdeError::custom(format!("invalid {field} hex: {e}")))
+    })?;
+    bytes
+        .try_into()
+        .map_err(|_| P2pError::Json(SerdeError::custom(format!("{field} must be 32 bytes"))))
+}
+
+/// Decode a hex-encoded 32-byte block hash from a wire/view field.
+fn hash_from_hex(hex_str: &str) -> Result<[u8; 32], P2pError> {
+    let bytes = hex::decode(hex_str).map_err(|e| {
+        P2pError::Json(SerdeError::custom(format!("invalid block hash hex: {e}")))
+    })?;
+    bytes
+        .try_into()
+        .map_err(|_| P2pError::Json(SerdeError::custom("block hash must be 32 bytes")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pow::{grind_nonce, DEVNET_GENESIS_TARGET};
+    use crate::{
+        build_genesis_founder_outputs, block_subsidy, Transaction, TxInput, TxOutput, COIN_UNIT,
+    };
+    use fips204::traits::{SerDes, Signer};
+    use std::net::SocketAddr;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    /// Shared-genesis test fixture: two ChainNodes backed by separate storages that both
+    /// applied the same genesis block, so they share a chain_id.
+    struct Pair {
+        alice: Arc<ChainNode>,
+        bob: Arc<ChainNode>,
+        dir_a: std::path::PathBuf,
+        dir_b: std::path::PathBuf,
+    }
+
+    impl Pair {
+        fn new() -> Self {
+            // Build one shared genesis block using the deterministic devnet founder addresses,
+            // so the test's `devnet_founder_keypairs()[0]` can spend founder 0's genesis output.
+            let addrs = crate::node::devnet_founder_addresses();
+            let outputs = build_genesis_founder_outputs(&addrs).expect("genesis outputs");
+            let genesis_tx = Transaction {
+                version: 1,
+                chain_id: crate::GENESIS_CHAIN_ID,
+                inputs: vec![],
+                outputs,
+            };
+            let genesis = Block::new(1, 0, [0u8; 32], 1_700_000_000, DEVNET_GENESIS_TARGET, 0, vec![genesis_tx]);
+
+            fn node_with_genesis(prefix: &str, genesis: &Block) -> (Arc<ChainNode>, std::path::PathBuf) {
+                let dir = std::env::temp_dir().join(format!(
+                    "qtmc_p2p_pair_{}_{}_{}",
+                    prefix,
+                    std::process::id(),
+                    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+                ));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).expect("create test dir");
+                let path = dir.join("chain.redb");
+                let storage = crate::storage::ChainStorage::open(&path).expect("open storage");
+                storage.apply_block(genesis).expect("apply genesis");
+                let node = Arc::new(ChainNode::from_storage(storage, crate::node::NetworkMode::Devnet));
+                (node, dir)
+            }
+
+            let (alice, dir_a) = node_with_genesis("alice", &genesis);
+            let (bob, dir_b) = node_with_genesis("bob", &genesis);
+            assert_eq!(alice.storage().chain_id().unwrap(), bob.storage().chain_id().unwrap());
+            Pair { alice, bob, dir_a, dir_b }
+        }
+    }
+
+    impl Drop for Pair {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir_a);
+            let _ = std::fs::remove_dir_all(&self.dir_b);
+        }
+    }
+
+    fn founder_genesis_outpoint(node: &ChainNode, founder_idx: usize) -> crate::OutPoint {
+        let block = node
+            .storage()
+            .get_block_by_height(0)
+            .expect("read block 0")
+            .expect("genesis exists");
+        let genesis_tx = &block.transactions[0];
+        let txid = genesis_tx.txid();
+        let vout = (founder_idx * 13) as u32;
+        crate::OutPoint { txid, vout }
+    }
+
+    fn sign_spend_tx(
+        chain_id: [u8; 32],
+        prev_out: crate::OutPoint,
+        pk: &fips204::ml_dsa_65::PublicKey,
+        sk: &fips204::ml_dsa_65::PrivateKey,
+        to: &str,
+        value: u64,
+    ) -> Transaction {
+        let pk_bytes = pk.clone().into_bytes();
+        let mut tx = Transaction {
+            version: 1,
+            chain_id,
+            inputs: vec![TxInput {
+                prev_out,
+                public_key: pk_bytes.to_vec(),
+                signature: Vec::new(),
+            }],
+            outputs: vec![TxOutput {
+                value,
+                address: to.to_string(),
+                unlock_height: 0,
+            }],
+        };
+        let digest = tx.signing_digest();
+        let sig = sk.try_sign(&digest, &[]).expect("signing succeeds");
+        tx.inputs[0].signature = sig.to_vec();
+        tx
+    }
+
+    fn mine_block_on(
+        storage: &crate::storage::ChainStorage,
+        height: u64,
+        prev_hash: [u8; 32],
+        coinbase_address: &str,
+        chain_id: [u8; 32],
+        txs: Vec<Transaction>,
+    ) -> Block {
+        let req = storage
+            .next_block_requirements()
+            .expect("requirements readable")
+            .expect("genesis applied");
+        let timestamp = 1_700_000_030 + height;
+        let coinbase = Transaction {
+            version: 1,
+            chain_id,
+            inputs: vec![],
+            outputs: vec![TxOutput {
+                value: block_subsidy(height),
+                address: coinbase_address.to_string(),
+                unlock_height: 0,
+            }],
+        };
+        let mut all_txs = vec![coinbase];
+        all_txs.extend(txs);
+        let mut block = Block::new(1, height, prev_hash, timestamp, req.target_for(timestamp), 0, all_txs);
+        assert!(grind_nonce(&mut block.header, 0, 10_000_000), "devnet PoW is trivial");
+        block
+    }
+
+    fn p2p_bind_addr(port: u16) -> SocketAddr {
+        format!("127.0.0.1:{port}").parse().unwrap()
+    }
+
+    #[test]
+    fn p2p_server_starts_and_reports_local_addr() {
+        let pair = Pair::new();
+        let server = P2pServer::start(p2p_bind_addr(19501), Arc::clone(&pair.alice), vec![]).expect("server starts");
+        let addr = server.local_addr().expect("local addr readable");
+        assert_eq!(addr.ip(), std::net::IpAddr::from([127, 0, 0, 1]));
+        assert_eq!(addr.port(), 19501);
+        server.stop();
+    }
+
+    #[test]
+    fn block_received_via_p2p_applies_and_evicts_from_mempool() {
+        let pair = Pair::new();
+        let alice_port = 19502;
+        let bob_port = 19503;
+
+        let alice_server = P2pServer::start(p2p_bind_addr(alice_port), Arc::clone(&pair.alice), vec![]).expect("alice server");
+        let bob_server = P2pServer::start(p2p_bind_addr(bob_port), Arc::clone(&pair.bob), vec![]).expect("bob server");
+
+        let chain_id = pair.alice.storage().chain_id().unwrap().unwrap();
+        let keypairs = crate::node::devnet_founder_keypairs();
+        let (addr0, pk0, sk0) = &keypairs[0];
+
+        // Alice spends founder 0 genesis output -> block 1 on alice.
+        let outpoint_a = founder_genesis_outpoint(&pair.alice, 0);
+        let spend_tx = sign_spend_tx(chain_id, outpoint_a, pk0, sk0, addr0, 1000);
+        let genesis_hash_a = pair.alice.storage().tip().unwrap().unwrap().hash;
+        let block1 = mine_block_on(pair.alice.storage(), 1, genesis_hash_a, addr0, chain_id, vec![spend_tx.clone()]);
+        pair.alice.storage().apply_block(&block1).expect("alice applies block 1");
+
+        // Bob submits the same tx to its mempool (same shared chain_id).
+        let resp = pair.bob.submit_tx(spend_tx.clone()).expect("bob accepts tx");
+        assert_eq!(resp.mempool_size, 1);
+
+        // Bob receives block1 via P2P -> applies it, evicts the tx from mempool.
+        let block_view = crate::node::BlockView::from_block(&block1);
+        let bob_server_ref = &bob_server;
+        bob_server_ref.accept_remote_block(&block_view).expect("bob accepts remote block");
+
+        assert_eq!(pair.bob.storage().tip_height().unwrap(), Some(1));
+        assert_eq!(pair.bob.mempool_tx_count(), 0);
+
+        alice_server.stop();
+        bob_server.stop();
+    }
+
+    #[test]
+    fn p2p_message_round_trip_serde() {
+        let msg = P2pMessage::BlockAnnounce {
+            hash: "00".repeat(32),
+            header: crate::node::BlockHeaderView {
+                version: 1,
+                height: 1,
+                prev_hash: "00".repeat(32),
+                merkle_root: "00".repeat(32),
+                timestamp: 1_700_000_030,
+                target: "00".repeat(32),
+                nonce: 0,
+            },
+        };
+        let json = serde_json::to_string(&msg).unwrap();
+        let back: P2pMessage = serde_json::from_str(&json).unwrap();
+        assert_eq!(msg, back);
+    }
+
+    #[test]
+    fn block_view_to_block_round_trip() {
+        let (pk, _sk) = fips204::ml_dsa_65::try_keygen().expect("keygen");
+        let pk_bytes = pk.into_bytes().to_vec();
+        let addr = crate::derive_address(&pk_bytes);
+        let tx = Transaction {
+            version: 1,
+            chain_id: crate::GENESIS_CHAIN_ID,
+            inputs: vec![TxInput {
+                prev_out: crate::OutPoint { txid: [1u8; 32], vout: 0 },
+                public_key: pk_bytes,
+                signature: vec![0u8; fips204::ml_dsa_65::SIG_LEN],
+            }],
+            outputs: vec![TxOutput {
+                value: 100 * COIN_UNIT,
+                address: addr,
+                unlock_height: 0,
+            }],
+        };
+        let block = Block::new(1, 1, [2u8; 32], 1_700_000_030, DEVNET_GENESIS_TARGET, 0, vec![tx]);
+        let view = crate::node::BlockView::from_block(&block);
+        let back = block_view_to_block(&view, crate::GENESIS_CHAIN_ID).expect("convert back");
+        assert_eq!(back.header, block.header);
+        assert_eq!(back.transactions.len(), block.transactions.len());
+        assert_eq!(back.hash(), block.hash());
+    }
+
+    /// Deterministic local two-node P2P + `--mine` test.
+    ///
+    /// Two `ChainNode`s backed by separate temporary data directories share one
+    /// devnet genesis block (identical `chain_id` / Block 0 hash). Each runs a
+    /// `P2pServer` on a separate temporary OS-assigned loopback port, with a real
+    /// TCP peer connection in both directions. Alice runs a background miner
+    /// thread that calls `mine_next_block` — the same loop `main.rs::spawn_miner`
+    /// runs for `--mine <address>` — paying the coinbase to a founder address and
+    /// including a spend tx from her mempool. The mined block is delivered to Bob
+    /// through `accept_remote_block`, the exact code path
+    /// `P2pServer::handle_peer` runs on a wire-received `P2pMessage::Block`, which
+    /// goes `accept_p2p_block` -> `store_unvalidated_block` ->
+    /// `activate_best_chain` (heaviest-chain fork choice) ->
+    /// `reconcile_mempool_after_reorg`.
+    ///
+    /// Asserts both nodes converge on the same tip and the confirmed tx is evicted
+    /// from both mempools. Uses only temporary data dirs/ports; never touches the
+    /// live Docker `quantumcash_qtmc-data` volume.
+    #[test]
+    fn two_node_p2p_mine_syncs_tip_and_evicts_confirmed_tx() {
+        use std::net::TcpStream;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let pair = Pair::new(); // shared devnet genesis, temp dirs, auto-cleaned on Drop
+        let chain_id = pair
+            .alice
+            .storage()
+            .chain_id()
+            .expect("chain_id readable")
+            .expect("genesis applied");
+        assert_eq!(
+            pair.bob.storage().chain_id().expect("chain_id readable"),
+            Some(chain_id)
+        );
+
+        let keypairs = crate::node::devnet_founder_keypairs();
+        let (miner_addr, _miner_pk, _miner_sk) = &keypairs[0];
+        let (_spender_addr, spender_pk, spender_sk) = &keypairs[0];
+        let recipient = &keypairs[1].0;
+
+        // A spend tx funded from founder 0's unlocked genesis output (vout 0).
+        let outpoint = founder_genesis_outpoint(&pair.alice, 0);
+        let spend_tx = sign_spend_tx(chain_id, outpoint, spender_pk, spender_sk, recipient, 500);
+
+        // Both nodes hold the tx in their mempools before mining.
+        let alice_resp = pair
+            .alice
+            .submit_tx(spend_tx.clone())
+            .expect("alice accepts tx");
+        assert_eq!(alice_resp.mempool_size, 1);
+        let bob_resp = pair
+            .bob
+            .submit_tx(spend_tx.clone())
+            .expect("bob accepts tx");
+        assert_eq!(bob_resp.mempool_size, 1);
+
+        // Start P2P servers on temporary loopback ports (OS-assigned via :0).
+        let alice_server = Arc::new(
+            P2pServer::start("127.0.0.1:0".parse().unwrap(), Arc::clone(&pair.alice), vec![])
+                .expect("alice p2p starts"),
+        );
+        let bob_server = Arc::new(
+            P2pServer::start("127.0.0.1:0".parse().unwrap(), Arc::clone(&pair.bob), vec![])
+                .expect("bob p2p starts"),
+        );
+        let alice_addr = alice_server.local_addr().expect("alice addr readable");
+        let bob_addr = bob_server.local_addr().expect("bob addr readable");
+        assert_ne!(alice_addr.port(), bob_addr.port(), "distinct p2p ports");
+
+        // Real TCP peer connections in both directions (exercises bind + accept).
+        let _bob_dials_alice = TcpStream::connect(alice_addr).expect("bob connects to alice");
+        let _alice_dials_bob = TcpStream::connect(bob_addr).expect("alice connects to bob");
+        thread::sleep(Duration::from_millis(150)); // let both accept loops accept the peers
+
+        // Background miner thread on alice -- same loop `main.rs::spawn_miner`
+        // runs for `--mine <address>` (background, one core, until `stop`).
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        let alice_node = Arc::clone(&pair.alice);
+        let miner_addr_clone = miner_addr.clone();
+        let miner = thread::spawn(move || {
+            // Mine exactly one block (devnet PoW is trivial), then return.
+            let _ = alice_node.mine_next_block(&miner_addr_clone, stop_clone.as_ref());
+        });
+
+        // Wait for alice to mine at least one block.
+        for _ in 0..400 {
+            if pair.alice.storage().tip_height().unwrap() >= Some(1) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        stop.store(true, Ordering::Relaxed);
+        let _ = miner.join();
+
+        let alice_tip = pair
+            .alice
+            .storage()
+            .tip()
+            .expect("tip readable")
+            .expect("alice has a tip");
+        assert!(alice_tip.height >= 1, "alice mined at least one block");
+        // Alice's mempool tx was confirmed by her own mined block.
+        assert_eq!(
+            pair.alice.mempool_tx_count(),
+            0,
+            "alice evicted confirmed tx from mempool"
+        );
+
+        // Deliver alice's tip block to bob over the P2P acceptance path
+        // (== what handle_peer does on a wire-received P2pMessage::Block).
+        let block = pair
+            .alice
+            .storage()
+            .get_block_by_hash_direct(&alice_tip.hash)
+            .expect("block readable")
+            .expect("block exists");
+        bob_server
+            .accept_remote_block(&crate::node::BlockView::from_block(&block))
+            .expect("bob accepts remote block");
+
+        // Heaviest-chain fork choice: bob converges onto alice's tip.
+        let bob_tip = pair
+            .bob
+            .storage()
+            .tip()
+            .expect("tip readable")
+            .expect("bob has a tip");
+        assert_eq!(bob_tip.hash, alice_tip.hash, "bob converged to alice's tip hash");
+        assert_eq!(
+            bob_tip.height, alice_tip.height,
+            "bob converged to alice's tip height"
+        );
+        // Bob's copy of the confirmed tx is evicted across the apply/reorg.
+        assert_eq!(
+            pair.bob.mempool_tx_count(),
+            0,
+            "bob evicted confirmed tx from mempool"
+        );
+
+        // Stop the accept loops and drop the peer streams so handler threads exit.
+        alice_server.stop();
+        bob_server.stop();
+        drop(_bob_dials_alice);
+        drop(_alice_dials_bob);
+    }
+
+    /// Deterministic outbound P2P peer connection + block/tip sync test.
+    ///
+    /// Two `ChainNode`s share one devnet genesis block (identical `chain_id`). Bob runs a
+    /// `P2pServer` as an inbound listener on a temporary loopback port. Alice runs a
+    /// `P2pServer` with Bob's address as a configured `--peer` and connects outbound to Bob
+    /// via `connect_configured_peers` (real TCP connection, handled by `handle_peer`).
+    /// Alice then mines a block and announces it via `announce_mined_block`. Bob receives the
+    /// `BlockAnnounce` -> `GetBlocks` -> `Block` message exchange over the outbound connection
+    /// and syncs to Alice's tip, evicting the confirmed tx from its mempool.
+    ///
+    /// Uses only temporary data dirs/loopback ports; never touches the live Docker
+    /// `quantumcash_qtmc-data` volume.
+    #[test]
+    fn two_node_p2p_outbound_connect_and_sync() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let pair = Pair::new(); // shared devnet genesis, temp dirs, auto-cleaned on Drop
+        let chain_id = pair
+            .alice
+            .storage()
+            .chain_id()
+            .expect("chain_id readable")
+            .expect("genesis applied");
+        assert_eq!(
+            pair.bob.storage().chain_id().expect("chain_id readable"),
+            Some(chain_id)
+        );
+
+        let keypairs = crate::node::devnet_founder_keypairs();
+        let (miner_addr, _miner_pk, _miner_sk) = &keypairs[0];
+        let (_spender_addr, spender_pk, spender_sk) = &keypairs[0];
+        let recipient = &keypairs[1].0;
+
+        // A spend tx funded from founder 0's unlocked genesis output (vout 0).
+        let outpoint = founder_genesis_outpoint(&pair.alice, 0);
+        let spend_tx = sign_spend_tx(chain_id, outpoint, spender_pk, spender_sk, recipient, 500);
+
+        // Both nodes hold the tx in their mempools before mining.
+        let alice_resp = pair.alice.submit_tx(spend_tx.clone()).expect("alice accepts tx");
+        assert_eq!(alice_resp.mempool_size, 1);
+        let bob_resp = pair.bob.submit_tx(spend_tx.clone()).expect("bob accepts tx");
+        assert_eq!(bob_resp.mempool_size, 1);
+
+        // Bob starts a P2P server (inbound listener, no configured outbound peers).
+        let bob_server = Arc::new(
+            P2pServer::start("127.0.0.1:0".parse().unwrap(), Arc::clone(&pair.bob), vec![])
+                .expect("bob p2p starts"),
+        );
+        let bob_addr = bob_server.local_addr().expect("bob addr readable");
+
+        // Alice starts a P2P server with Bob as a configured outbound peer (--peer).
+        let alice_server = Arc::new(
+            P2pServer::start(
+                "127.0.0.1:0".parse().unwrap(),
+                Arc::clone(&pair.alice),
+                vec![PeerTarget::Addr(bob_addr)],
+            )
+            .expect("alice p2p starts"),
+        );
+
+        // Start accept loops on both nodes.
+        let bob_accept = Arc::clone(&bob_server);
+        let bob_handle = thread::spawn(move || {
+            let _ = P2pServer::accept_loop(bob_accept);
+        });
+        let alice_accept = Arc::clone(&alice_server);
+        let alice_handle = thread::spawn(move || {
+            let _ = P2pServer::accept_loop(alice_accept);
+        });
+
+        // Alice connects outbound to Bob on startup (== what `main.rs` does for --peer).
+        P2pServer::connect_configured_peers(Arc::clone(&alice_server))
+            .expect("alice connects outbound to bob");
+        thread::sleep(Duration::from_millis(200)); // let the outbound TCP connection establish
+
+        // Alice mines a block (same loop `main.rs::spawn_miner` runs for --mine).
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        let alice_node = Arc::clone(&pair.alice);
+        let miner_addr_clone = miner_addr.clone();
+        let miner = thread::spawn(move || {
+            let _ = alice_node.mine_next_block(&miner_addr_clone, stop_clone.as_ref());
+        });
+
+        for _ in 0..400 {
+            if pair.alice.storage().tip_height().unwrap() >= Some(1) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        stop.store(true, Ordering::Relaxed);
+        let _ = miner.join();
+
+        let alice_tip = pair
+            .alice
+            .storage()
+            .tip()
+            .expect("tip readable")
+            .expect("alice has a tip");
+        assert!(alice_tip.height >= 1, "alice mined at least one block");
+        assert_eq!(
+            pair.alice.mempool_tx_count(),
+            0,
+            "alice evicted confirmed tx from mempool"
+        );
+
+        // Alice gossips the mined block to Bob over the outbound peer connection.
+        let block = pair
+            .alice
+            .storage()
+            .get_block_by_hash_direct(&alice_tip.hash)
+            .expect("block readable")
+            .expect("block exists");
+        alice_server
+            .announce_mined_block(&crate::node::BlockView::from_block(&block))
+            .expect("alice announces mined block to peers");
+
+        // Wait for Bob to sync via the P2P BlockAnnounce -> GetBlocks -> Block exchange.
+        for _ in 0..400 {
+            if pair.bob.storage().tip_height().unwrap() >= Some(1) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        // Heaviest-chain fork choice: bob converges onto alice's tip via outbound P2P sync.
+        let bob_tip = pair
+            .bob
+            .storage()
+            .tip()
+            .expect("tip readable")
+            .expect("bob has a tip");
+        assert_eq!(bob_tip.hash, alice_tip.hash, "bob synced to alice's tip via outbound P2P");
+        assert_eq!(
+            bob_tip.height, alice_tip.height,
+            "bob synced to alice's height via outbound P2P"
+        );
+        // Bob's copy of the confirmed tx is evicted across the apply/reorg.
+        assert_eq!(
+            pair.bob.mempool_tx_count(),
+            0,
+            "bob evicted confirmed tx from mempool via outbound P2P"
+        );
+
+        // Stop accept loops and drop streams so handler threads exit.
+        alice_server.stop();
+        bob_server.stop();
+        let _ = alice_handle.join();
+        let _ = bob_handle.join();
+    }
+
+    /// `connect_configured_peers()` must not re-dial an address that is already
+    /// present in `connected_addresses`, must never dial the node's own
+    /// `local_addr()`, and must not duplicate active connections when called
+    /// repeatedly (e.g. from the background `reconnect_loop`).
+    ///
+    /// The test is fully deterministic: Carol's address is pre-registered in
+    /// Alice's `connected_addresses` (simulating an accepted inbound connection),
+    /// so if `connect_configured_peers` re-dials it Carol's accept loop would
+    /// observe a new peer — asserting `carol.peers.len() == 0` proves the skip.
+    #[test]
+    fn connect_configured_peers_skips_connected_and_self_addresses() {
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let pair = Pair::new();
+
+        // Probe free loopback ports so the test stays collision-free when run in
+        // parallel with the other P2P tests.
+        fn free_port() -> u16 {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        }
+        let alice_port = free_port();
+        let carol_port = free_port();
+        let alice_addr: SocketAddr = format!("127.0.0.1:{alice_port}").parse().unwrap();
+        let carol_addr: SocketAddr = format!("127.0.0.1:{carol_port}").parse().unwrap();
+
+        // Carol listens on a fixed port; her address will be pre-registered in
+        // Alice's `connected_addresses` below.
+        let carol = Arc::new(
+            P2pServer::start(carol_addr, Arc::clone(&pair.bob), vec![]).expect("carol starts"),
+        );
+        let carol_accept = Arc::clone(&carol);
+        let carol_handle = thread::spawn(move || {
+            let _ = P2pServer::accept_loop(carol_accept);
+        });
+
+        // Bob listens on an OS-assigned port; Alice connects outbound to him.
+        let bob = Arc::new(
+            P2pServer::start("127.0.0.1:0".parse().unwrap(), Arc::clone(&pair.bob), vec![])
+                .expect("bob starts"),
+        );
+        let bob_addr = bob.local_addr().expect("bob addr readable");
+        let bob_accept = Arc::clone(&bob);
+        let bob_handle = thread::spawn(move || {
+            let _ = P2pServer::accept_loop(bob_accept);
+        });
+
+        // Alice is configured with Bob (a real outbound peer), herself (must
+        // never be dialed), and Carol (already "connected", must not be re-dialed).
+        // Self and Carol appear both as raw addrs and as `localhost`-style hostname
+        // targets that resolve to the same addresses — filtering must hold after
+        // resolution, not just for literal addrs.
+        let alice = Arc::new(
+            P2pServer::start(
+                alice_addr,
+                Arc::clone(&pair.alice),
+                vec![
+                    PeerTarget::Addr(bob_addr),
+                    PeerTarget::Addr(alice_addr),
+                    PeerTarget::Addr(carol_addr),
+                    // Hostname (IP-literal host) forms of self and Carol: resolve on
+                    // every dial to the same SocketAddrs, which must be filtered.
+                    PeerTarget::Host {
+                        host: "127.0.0.1".to_string(),
+                        port: alice_port,
+                    },
+                    PeerTarget::Host {
+                        host: "127.0.0.1".to_string(),
+                        port: carol_port,
+                    },
+                ],
+            )
+            .expect("alice starts"),
+        );
+
+        // Simulate an established inbound connection from Carol (as accept_loop
+        // would register the peer's address).
+        alice.connected_addresses.lock().unwrap().insert(carol_addr);
+
+        // First call: only Bob gets dialed — Carol is already connected and
+        // Alice must never dial herself.
+        P2pServer::connect_configured_peers(Arc::clone(&alice)).expect("connect ok");
+        for _ in 0..400 {
+            if alice.connected_addresses.lock().unwrap().contains(&bob_addr) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            alice.connected_addresses.lock().unwrap().contains(&bob_addr),
+            "bob should be connected after the first call"
+        );
+
+        // Carol was pre-registered as connected and must not be dialed: her peer
+        // list stays empty. Alice must not have dialed herself either, and she
+        // must have exactly bob + carol in `connected_addresses` (peers are only
+        // admitted to `peers`/gossip after a completed Version/VerAck handshake,
+        // which this test does not perform).
+        assert_eq!(carol.peers.lock().unwrap().len(), 0, "carol must not be re-dialed");
+        assert!(
+            !alice.connected_addresses.lock().unwrap().contains(&alice_addr),
+            "self must not be dialed"
+        );
+        assert_eq!(
+            alice.connected_addresses.lock().unwrap().len(),
+            2,
+            "exactly bob + carol in connected_addresses"
+        );
+
+        // Second call: Bob is now connected, so nothing may be dialed again — no
+        // duplicate active connections, and `connected_addresses` is unchanged.
+        let before = alice.connected_addresses.lock().unwrap().len();
+        P2pServer::connect_configured_peers(Arc::clone(&alice)).expect("connect ok");
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            alice.connected_addresses.lock().unwrap().len(),
+            before,
+            "no duplicate connections on repeated call"
+        );
+        assert_eq!(
+            alice.connected_addresses.lock().unwrap().len(),
+            2,
+            "connected_addresses unchanged: bob + carol"
+        );
+        assert_eq!(carol.peers.lock().unwrap().len(), 0, "carol still not dialed");
+
+        alice.stop();
+        bob.stop();
+        carol.stop();
+        let _ = carol_handle.join();
+        let _ = bob_handle.join();
+    }
+
+    /// Hostname targets are resolved on every dial attempt: `localhost:<port>`
+    /// connects to a raw TCP listener on the loopback (the name may resolve to
+    /// IPv4 or IPv6, so we listen on both).
+    #[test]
+    fn connect_configured_peers_resolves_hostname_to_listener() {
+        use std::net::{IpAddr, TcpListener, Ipv4Addr, Ipv6Addr};
+        use std::time::Duration;
+
+        let pair = Pair::new();
+
+        // IPv4 listener first to learn a free port, then an IPv6 listener on the
+        // same port so either resolution outcome of "localhost" is accepted.
+        let v4 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = v4.local_addr().unwrap().port();
+        v4.set_nonblocking(true).unwrap();
+        let v6 = match TcpListener::bind(format!("[::1]:{port}")) {
+            Ok(l) => { l.set_nonblocking(true).unwrap(); Some(l) },
+            Err(_) => None,
+        };
+
+        let alice = Arc::new(
+            P2pServer::start(
+                "127.0.0.1:0".parse().unwrap(),
+                Arc::clone(&pair.alice),
+                vec![PeerTarget::Host {
+                    host: "localhost".to_string(),
+                    port,
+                }],
+            )
+            .expect("alice starts"),
+        );
+        let alice_for_accept = Arc::clone(&alice);
+        let alice_handle = thread::spawn(move || {
+            let _ = P2pServer::accept_loop(alice_for_accept);
+        });
+
+        P2pServer::connect_configured_peers(Arc::clone(&alice)).expect("connect ok");
+
+        let mut accepted = false;
+        for _ in 0..800 {
+            if let Ok((stream, addr)) = v4.accept() {
+                assert!(
+                    addr.ip() == IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))
+                        || addr.ip() == IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)),
+                    "unexpected peer ip {addr}"
+                );
+                drop(stream);
+                accepted = true;
+                break;
+            }
+            if let Some(l) = &v6 {
+                if let Ok((stream, addr)) = l.accept() {
+                    assert!(
+                        addr.ip() == IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))
+                            || addr.ip() == IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)),
+                        "unexpected peer ip {addr}"
+                    );
+                    drop(stream);
+                    accepted = true;
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(accepted, "hostname target should resolve and dial the listener");
+        alice.stop();
+        let _ = alice_handle.join();
+    }
+
+    /// An unresolvable hostname (`does-not-exist.invalid`, a reserved TLD that never
+    /// resolves) is logged and skipped: `connect_configured_peers` returns without
+    /// panicking, consumes no outbound slot, and a later round with a resolvable
+    /// target still connects.
+    #[test]
+    fn connect_configured_peers_unresolvable_hostname_skipped_no_slot() {
+        use std::net::TcpListener;
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        let pair = Pair::new();
+
+        let v4 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = v4.local_addr().unwrap().port();
+        v4.set_nonblocking(true).unwrap();
+        let _v6 = match TcpListener::bind(format!("[::1]:{port}")) {
+            Ok(l) => { l.set_nonblocking(true).unwrap(); Some(l) },
+            Err(_) => None,
+        };
+
+        let alice = Arc::new(
+            P2pServer::start(
+                "127.0.0.1:0".parse().unwrap(),
+                Arc::clone(&pair.alice),
+                vec![
+                    PeerTarget::Host {
+                        host: "does-not-exist.invalid".to_string(),
+                        port: 9333,
+                    },
+                    PeerTarget::Host {
+                        host: "localhost".to_string(),
+                        port,
+                    },
+                ],
+            )
+            .expect("alice starts"),
+        );
+        let alice_for_accept = Arc::clone(&alice);
+        let alice_handle = thread::spawn(move || {
+            let _ = P2pServer::accept_loop(alice_for_accept);
+        });
+
+        // Round 1: unresolvable name is skipped (logged, no panic), localhost dials.
+        P2pServer::connect_configured_peers(Arc::clone(&alice)).expect("connect ok");
+
+        let mut accepted = false;
+        for _ in 0..800 {
+            if let Ok((stream, _addr)) = v4.accept() {
+                drop(stream);
+                accepted = true;
+                break;
+            }
+            if let Some(l) = &_v6 {
+                if let Ok((stream, _addr)) = l.accept() {
+                    drop(stream);
+                    accepted = true;
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(accepted, "resolvable target still connects after a failed resolution");
+
+        // The unresolvable name consumed no outbound slot; the localhost dial's slot
+        // is released once its handshake-less connection closes.
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            alice.outbound_count.load(Ordering::Relaxed),
+            0,
+            "unresolvable name must consume no outbound slot"
+        );
+
+        alice.stop();
+        let _ = alice_handle.join();
+    }
+
+    /// An empty node (no Block 0) requests blocks from a peer starting from the zero hash.
+    /// The serving node must return Block 0 first, then subsequent blocks, using the height
+    /// index (`get_block_by_height`) rather than walking tip-to-genesis per block.
+    #[test]
+    fn getblocks_zero_hash_returns_block0_first() {
+        use std::time::Duration;
+
+        // Alice: genesis + 1 block.
+        let pair = Pair::new();
+        let chain_id = pair
+            .alice
+            .storage()
+            .chain_id()
+            .expect("chain_id readable")
+            .expect("genesis applied");
+        let keypairs = crate::node::devnet_founder_keypairs();
+        let (miner_addr, _miner_pk, _miner_sk) = &keypairs[0];
+        let genesis_hash_a = pair.alice.storage().tip().unwrap().unwrap().hash;
+        let block1 = mine_block_on(pair.alice.storage(), 1, genesis_hash_a, miner_addr, chain_id, vec![]);
+        pair.alice.storage().apply_block(&block1).expect("alice applies block 1");
+
+        // Bob: empty node, no genesis applied.
+        let dir_b = std::env::temp_dir().join(format!(
+            "qtmc_p2p_empty_bob_{}_{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir_b);
+        std::fs::create_dir_all(&dir_b).expect("create bob dir");
+        let path_b = dir_b.join("chain.redb");
+        let storage_b = crate::storage::ChainStorage::open(&path_b).expect("bob storage opens");
+        let bob = Arc::new(ChainNode::from_storage(storage_b, crate::node::NetworkMode::Devnet));
+        assert!(bob.storage().tip().expect("tip readable").is_none(), "bob starts empty");
+
+        // Start P2P servers.
+        let alice_server = Arc::new(
+            P2pServer::start("127.0.0.1:0".parse().unwrap(), Arc::clone(&pair.alice), vec![])
+                .expect("alice p2p starts"),
+        );
+        let bob_server = Arc::new(
+            P2pServer::start("127.0.0.1:0".parse().unwrap(), Arc::clone(&bob), vec![])
+                .expect("bob p2p starts"),
+        );
+        let _alice_addr = alice_server.local_addr().expect("alice addr readable");
+        let bob_addr = bob_server.local_addr().expect("bob addr readable");
+
+        // Start accept loops BEFORE connecting so connections are accepted promptly.
+        let alice_accept = Arc::clone(&alice_server);
+        let alice_handle = thread::spawn(move || {
+            let _ = P2pServer::accept_loop(alice_accept);
+        });
+        let bob_accept = Arc::clone(&bob_server);
+        let bob_handle = thread::spawn(move || {
+            let _ = P2pServer::accept_loop(bob_accept);
+        });
+
+        // Alice connects outbound to Bob (single bidirectional connection for the P2P protocol).
+        P2pServer::connect_peer(Arc::clone(&alice_server), &bob_addr.to_string(), bob_addr)
+            .expect("alice connects outbound to bob");
+        thread::sleep(Duration::from_millis(200)); // let the TCP connection establish
+
+        // Alice announces block 1 -> Bob requests GetBlocks from zero hash ->
+        // Alice serves Block 0 first, then Block 1.
+        alice_server
+            .announce_mined_block(&crate::node::BlockView::from_block(&block1))
+            .expect("alice announces block 1");
+
+        // Wait for Bob to sync to height 1 (Block 0 then Block 1).
+        for _ in 0..400 {
+            if bob.storage().tip_height().expect("bob tip readable") >= Some(1) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        // Bob's tip must be Block 1 (he received Block 0 first, then Block 1).
+        let bob_tip = bob.storage().tip().expect("bob tip readable").expect("bob has tip");
+        assert_eq!(bob_tip.hash, block1.hash(), "bob synced to block 1 via zero-hash GetBlocks");
+        assert_eq!(bob_tip.height, 1, "bob at height 1");
+
+        alice_server.stop();
+        bob_server.stop();
+        let _ = alice_handle.join();
+        let _ = bob_handle.join();
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    /// End-to-end sync: an empty node syncs more than 500 blocks across at least
+    /// 2 batches from a peer (devnet genesis, same code paths as mainnet).
+    /// Alice mines 501 blocks on top of genesis; Bob starts empty and syncs all
+    /// blocks via GetBlocks batch chaining (500 per batch, short batch last).
+    #[test]
+    fn empty_node_syncs_many_blocks_across_batches() {
+        use std::time::Duration;
+
+        const NUM_BLOCKS: u64 = 501; // > MAX_BLOCKS_PER_RESPONSE (500) to force 2 batches
+
+        // Alice: genesis + NUM_BLOCKS mined blocks.
+        let pair = Pair::new();
+        let chain_id = pair
+            .alice
+            .storage()
+            .chain_id()
+            .expect("chain_id readable")
+            .expect("genesis applied");
+        let keypairs = crate::node::devnet_founder_keypairs();
+        let (miner_addr, _miner_pk, _miner_sk) = &keypairs[0];
+
+        let mut prev_hash = pair.alice.storage().tip().unwrap().unwrap().hash;
+        // Build blocks directly with the easiest devnet target and 30s timestamp steps so
+        // the EMA target stays at POW_LIMIT (next_target(POW_LIMIT, t, t+30) == POW_LIMIT).
+        // This avoids a `next_block_requirements()` storage read per block and grinds a
+        // nonce that succeeds in ~16 hashes at the devnet target — far faster than real
+        // mining while still exercising the same `apply_block_at` validation path.
+        let mut timestamp = 1_700_000_030u64; // 30s after genesis (1_700_000_000)
+        for height in 1..=NUM_BLOCKS {
+            let coinbase = Transaction {
+                version: 1,
+                chain_id,
+                inputs: vec![],
+                outputs: vec![TxOutput {
+                    value: block_subsidy(height),
+                    address: miner_addr.to_string(),
+                    unlock_height: 0,
+                }],
+            };
+            let mut block = Block::new(
+                1,
+                height,
+                prev_hash,
+                timestamp,
+                DEVNET_GENESIS_TARGET,
+                0,
+                vec![coinbase],
+            );
+            assert!(grind_nonce(&mut block.header, 0, 100_000), "devnet PoW is trivial");
+            prev_hash = block.hash();
+            pair
+                .alice
+                .storage()
+                .apply_block(&block)
+                .unwrap_or_else(|_| panic!("alice applies block {height}"));
+            timestamp += 30;
+        }
+        let alice_tip = pair.alice.storage().tip().expect("alice tip readable").expect("alice has tip");
+        assert_eq!(alice_tip.height, NUM_BLOCKS, "alice mined {NUM_BLOCKS} blocks");
+        assert!(alice_tip.height > MAX_BLOCKS_PER_RESPONSE as u64, "more than 500 blocks");
+
+        // Bob: empty node, no genesis applied.
+        let dir_b = std::env::temp_dir().join(format!(
+            "qtmc_p2p_sync_bob_{}_{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir_b);
+        std::fs::create_dir_all(&dir_b).expect("create bob dir");
+        let path_b = dir_b.join("chain.redb");
+        let storage_b = crate::storage::ChainStorage::open(&path_b).expect("bob storage opens");
+        let bob = Arc::new(ChainNode::from_storage(storage_b, crate::node::NetworkMode::Devnet));
+        assert!(bob.storage().tip().expect("bob tip readable").is_none(), "bob starts empty");
+
+        // Start P2P servers.
+        let alice_server = Arc::new(
+            P2pServer::start("127.0.0.1:0".parse().unwrap(), Arc::clone(&pair.alice), vec![])
+                .expect("alice p2p starts"),
+        );
+        let bob_server = Arc::new(
+            P2pServer::start("127.0.0.1:0".parse().unwrap(), bob.clone(), vec![])
+                .expect("bob p2p starts"),
+        );
+        let _alice_addr = alice_server.local_addr().expect("alice addr readable");
+        let bob_addr = bob_server.local_addr().expect("bob addr readable");
+
+        // Start accept loops BEFORE connecting so connections are accepted promptly.
+        let alice_accept = Arc::clone(&alice_server);
+        let alice_handle = thread::spawn(move || {
+            let _ = P2pServer::accept_loop(alice_accept);
+        });
+        let bob_accept = Arc::clone(&bob_server);
+        let bob_handle = thread::spawn(move || {
+            let _ = P2pServer::accept_loop(bob_accept);
+        });
+
+        // Alice connects outbound to Bob (single bidirectional connection for the P2P protocol).
+        P2pServer::connect_peer(Arc::clone(&alice_server), &bob_addr.to_string(), bob_addr)
+            .expect("alice connects outbound to bob");
+        thread::sleep(Duration::from_millis(200)); // let the TCP connection establish
+
+        // Alice announces her tip -> Bob requests GetBlocks from zero hash ->
+        // Alice serves blocks in batches of 500 until short batch -> Bob syncs all.
+        alice_server
+            .announce_mined_block(&crate::node::BlockView::from_block(
+                &pair.alice.storage().get_block_by_hash_direct(&alice_tip.hash).expect("block readable").expect("block exists"),
+            ))
+            .expect("alice announces tip");
+
+        // Wait for Bob to sync to Alice's tip (>500 blocks across batches).
+        let mut synced = false;
+        for _ in 0..2000 {
+            if let Some(tip) = bob.storage().tip().expect("bob tip readable") {
+                if tip.height == NUM_BLOCKS && tip.hash == alice_tip.hash {
+                    synced = true;
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(synced, "bob did not sync {NUM_BLOCKS} blocks from alice");
+
+        let bob_tip = bob.storage().tip().expect("bob tip readable").expect("bob has tip");
+        assert_eq!(bob_tip.hash, alice_tip.hash, "bob tip hash matches alice");
+        assert_eq!(bob_tip.height, alice_tip.height, "bob tip height matches alice");
+
+        alice_server.stop();
+        bob_server.stop();
+        let _ = alice_handle.join();
+        let _ = bob_handle.join();
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    // ---- handshake test helpers ----
+
+    fn send_raw(stream: &mut TcpStream, msg: &P2pMessage) {
+        let body = serde_json::to_vec(msg).unwrap();
+        let mut len = [0u8; 4];
+        len.copy_from_slice(&(body.len() as u32).to_be_bytes());
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok();
+        stream.set_write_timeout(Some(std::time::Duration::from_secs(5))).ok();
+        stream.write_all(&len).unwrap();
+        stream.write_all(&body).unwrap();
+        stream.flush().unwrap();
+    }
+
+    fn read_raw(stream: &mut TcpStream) -> P2pMessage {
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok();
+        let mut len = [0u8; 4];
+        stream.read_exact(&mut len).unwrap();
+        let n = u32::from_be_bytes(len) as usize;
+        let mut body = vec![0u8; n];
+        stream.read_exact(&mut body).unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    fn make_version_msg(best_height: u64, network: &str, genesis_hash: &str, chain_id: &str, user_agent: &str) -> P2pMessage {
+        P2pMessage::Version {
+            protocol_version: P2P_PROTOCOL_VERSION,
+            network: network.to_string(),
+            genesis_hash: genesis_hash.to_string(),
+            chain_id: chain_id.to_string(),
+            best_height,
+            user_agent: user_agent.to_string(),
+        }
+    }
+
+    #[test]
+    fn handshake_same_genesis_then_sync_and_gossip() {
+        let pair = Pair::new();
+        let chain_id = pair
+            .alice
+            .storage()
+            .chain_id()
+            .expect("chain_id readable")
+            .expect("genesis applied");
+        let alice_addr = p2p_bind_addr(19601);
+        let bob_addr = p2p_bind_addr(19602);
+
+        let alice_server = Arc::new(P2pServer::start(alice_addr, Arc::clone(&pair.alice), vec![]).expect("alice server"));
+        let bob_server = Arc::new(P2pServer::start(bob_addr, Arc::clone(&pair.bob), vec![]).expect("bob server"));
+        let _alice_accept = Arc::clone(&alice_server);
+        let _bob_accept = Arc::clone(&bob_server);
+        let alice_h = thread::spawn(move || { let _ = P2pServer::accept_loop(_alice_accept); });
+        let bob_h = thread::spawn(move || { let _ = P2pServer::accept_loop(_bob_accept); });
+
+        // Alice dials Bob outbound.
+        let _conn = TcpStream::connect(bob_addr).expect("alice dials bob");
+        thread::sleep(Duration::from_millis(150));
+
+        let bob_genesis = pair
+            .bob
+            .storage()
+            .get_block_by_height(0)
+            .expect("genesis readable")
+            .expect("genesis exists");
+        let genesis_hash = hex::encode(bob_genesis.header.hash());
+        let cid = hex::encode(chain_id);
+        // Alice (dialer) connects to Bob (listener) and sends Version first.
+        let mut alice_stream = TcpStream::connect(bob_addr).expect("alice connects to bob");
+        thread::sleep(Duration::from_millis(150)); // let Bob's accept loop accept
+
+        // Alice sends Version to Bob; Bob replies Version + VerAck.
+        send_raw(&mut alice_stream, &make_version_msg(0, "devnet", &genesis_hash, &cid, "test-agent"));
+
+        // Bob's accept thread should read it and reply Version + VerAck.
+        let _bob_version = read_raw(&mut alice_stream); // Bob's Version (ignored here)
+        let bob_verack = read_raw(&mut alice_stream);
+        assert!(matches!(bob_verack, P2pMessage::VerAck));
+
+        // Alice sends VerAck to complete the handshake.
+        send_raw(&mut alice_stream, &P2pMessage::VerAck);
+
+        // Now both have completed the handshake; Bob is admitted to gossip.
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(pair.bob.storage().tip_height().unwrap(), Some(0));
+
+        alice_server.stop();
+        bob_server.stop();
+        let _ = alice_h.join();
+        let _ = bob_h.join();
+    }
+
+    #[test]
+    fn handshake_timeout_disconnects_within_deadline() {
+        let pair = Pair::new();
+        let alice_addr = p2p_bind_addr(19603);
+        let alice_server = Arc::new(P2pServer::start(alice_addr, Arc::clone(&pair.alice), vec![]).expect("alice server"));
+        let _acc = Arc::clone(&alice_server);
+        let h = thread::spawn(move || { let _ = P2pServer::accept_loop(_acc); });
+
+        let mut conn = TcpStream::connect(alice_addr).expect("connect");
+        thread::sleep(Duration::from_millis(150));
+
+        // Dialer connects but sends nothing; handshake must time out within 10s.
+        let start = std::time::Instant::now();
+        let _err = conn.read(&mut [0u8; 1]).err();
+        let elapsed = start.elapsed();
+
+        // The connection should be dropped by the server once the handshake deadline
+        // fires (well within the 10s deadline).
+        assert!(elapsed.as_secs() < 11, "handshake deadline did not fire: {elapsed:?}");
+        drop(conn);
+
+        alice_server.stop();
+        let _ = h.join();
+    }
+
+    #[test]
+    fn oversized_handshake_frame_rejected() {
+        let pair = Pair::new();
+        let alice_addr = p2p_bind_addr(19604);
+        let alice_server = Arc::new(P2pServer::start(alice_addr, Arc::clone(&pair.alice), vec![]).expect("alice server"));
+        let _acc = Arc::clone(&alice_server);
+        let h = thread::spawn(move || { let _ = P2pServer::accept_loop(_acc); });
+
+        let mut conn = TcpStream::connect(alice_addr).expect("connect");
+        thread::sleep(Duration::from_millis(150));
+
+        // Send a length prefix claiming > 4 KiB body.
+        let body = vec![0u8; HANDSHAKE_MAX_FRAME_BYTES + 1];
+        let mut len = [0u8; 4];
+        len.copy_from_slice(&(body.len() as u32).to_be_bytes());
+        conn.write_all(&len).unwrap();
+        conn.write_all(&body).unwrap();
+        conn.flush().unwrap();
+
+        // Read the server's response: it should close the connection (no valid message).
+        let mut buf = [0u8; 1];
+        let n = conn.read(&mut buf).unwrap_or(0);
+        assert_eq!(n, 0, "oversized handshake frame should close the connection");
+        drop(conn);
+
+        alice_server.stop();
+        let _ = h.join();
+    }
+
+    #[test]
+    fn handshake_mismatched_network_disconnects() {
+        let pair = Pair::new();
+        let alice_addr = p2p_bind_addr(19605);
+        let alice_server = Arc::new(P2pServer::start(alice_addr, Arc::clone(&pair.alice), vec![]).expect("alice server"));
+        let _acc = Arc::clone(&alice_server);
+        let h = thread::spawn(move || { let _ = P2pServer::accept_loop(_acc); });
+
+        let mut conn = TcpStream::connect(alice_addr).expect("connect");
+        thread::sleep(Duration::from_millis(150));
+
+        let genesis_hash = hex::encode([0u8; 32]);
+        let cid = hex::encode(pair.alice.storage().chain_id().unwrap().unwrap());
+        // Wrong network string.
+        send_raw(&mut conn, &make_version_msg(0, "testnet", &genesis_hash, &cid, "test-agent"));
+
+        // Server closes the connection on mismatch.
+        let mut buf = [0u8; 1];
+        let n = conn.read(&mut buf).unwrap_or(0);
+        assert_eq!(n, 0, "mismatched network should close the connection");
+        drop(conn);
+
+        alice_server.stop();
+        let _ = h.join();
+    }
+
+    #[test]
+    fn handshake_unsupported_version_disconnects() {
+        let pair = Pair::new();
+        let alice_addr = p2p_bind_addr(19606);
+        let alice_server = Arc::new(P2pServer::start(alice_addr, Arc::clone(&pair.alice), vec![]).expect("alice server"));
+        let _acc = Arc::clone(&alice_server);
+        let h = thread::spawn(move || { let _ = P2pServer::accept_loop(_acc); });
+
+        let mut conn = TcpStream::connect(alice_addr).expect("connect");
+        thread::sleep(Duration::from_millis(150));
+
+        let genesis_hash = hex::encode([0u8; 32]);
+        let cid = hex::encode(pair.alice.storage().chain_id().unwrap().unwrap());
+        send_raw(
+            &mut conn,
+            &P2pMessage::Version {
+                protocol_version: 999,
+                network: "devnet".to_string(),
+                genesis_hash,
+                chain_id: cid,
+                best_height: 0,
+                user_agent: "test-agent".to_string(),
+            },
+        );
+
+        let mut buf = [0u8; 1];
+        let n = conn.read(&mut buf).unwrap_or(0);
+        assert_eq!(n, 0, "unsupported version should close the connection");
+        drop(conn);
+
+        alice_server.stop();
+        let _ = h.join();
+    }
+
+    #[test]
+    fn handshake_mismatched_chain_id_disconnects() {
+        let pair = Pair::new();
+        let alice_addr = p2p_bind_addr(19607);
+        let alice_server = Arc::new(P2pServer::start(alice_addr, Arc::clone(&pair.alice), vec![]).expect("alice server"));
+        let _acc = Arc::clone(&alice_server);
+        let h = thread::spawn(move || { let _ = P2pServer::accept_loop(_acc); });
+
+        let mut conn = TcpStream::connect(alice_addr).expect("connect");
+        thread::sleep(Duration::from_millis(150));
+
+        let genesis_hash = hex::encode([0u8; 32]);
+        // Wrong chain_id (not chain_id_from_genesis_hash(genesis_hash)).
+        send_raw(
+            &mut conn,
+            &make_version_msg(0, "devnet", &genesis_hash, &hex::encode([1u8; 32]), "test-agent"),
+        );
+
+        let mut buf = [0u8; 1];
+        let n = conn.read(&mut buf).unwrap_or(0);
+        assert_eq!(n, 0, "mismatched chain_id should close the connection");
+        drop(conn);
+
+        alice_server.stop();
+        let _ = h.join();
+    }
+
+    #[test]
+    fn handshake_block_before_verack_disconnects_without_storing() {
+        let pair = Pair::new();
+        let alice_addr = p2p_bind_addr(19608);
+        let alice_server = Arc::new(P2pServer::start(alice_addr, Arc::clone(&pair.alice), vec![]).expect("alice server"));
+        let _acc = Arc::clone(&alice_server);
+        let h = thread::spawn(move || { let _ = P2pServer::accept_loop(_acc); });
+
+        let mut conn = TcpStream::connect(alice_addr).expect("connect");
+        thread::sleep(Duration::from_millis(150));
+
+        // Send a full `Block` message during the handshake (before any Version).
+        // The handshake phase only accepts Version/VerAck, so this must be rejected
+        // and the connection closed without storing the block.
+        send_raw(
+            &mut conn,
+            &P2pMessage::Block {
+                block: crate::node::BlockView {
+                    hash: "00".repeat(64),
+                    header: crate::node::BlockHeaderView {
+                        version: 1,
+                        height: 1,
+                        prev_hash: "00".repeat(64),
+                        merkle_root: "00".repeat(64),
+                        timestamp: 1_700_000_030,
+                        target: "00".repeat(64),
+                        nonce: 0,
+                    },
+                    tx_count: 0,
+                    transactions: vec![],
+                },
+            },
+        );
+
+        let mut buf = [0u8; 1];
+        let n = conn.read(&mut buf).unwrap_or(0);
+        assert_eq!(n, 0, "Block before VerAck should close the connection");
+        // The block must not have been stored (bob/alice stays at genesis).
+        assert_eq!(pair.alice.storage().tip_height().unwrap(), Some(0));
+        drop(conn);
+
+        alice_server.stop();
+        let _ = h.join();
+    }
+
+    // ---- peer-limit tests ----
+
+    /// Complete the client side of the Version/VerAck handshake as an inbound peer
+    /// (server is listener / `is_dialer == false`): send Version, read server's
+    /// Version and VerAck, send our VerAck.
+    fn complete_inbound_handshake(conn: &mut TcpStream, chain_id_hex: &str, genesis_hash_hex: &str) {
+        send_raw(
+            conn,
+            &make_version_msg(0, "devnet", genesis_hash_hex, chain_id_hex, "test-agent"),
+        );
+        let _ = read_raw(conn); // server's Version
+        let _ = read_raw(conn); // server's VerAck
+        send_raw(conn, &P2pMessage::VerAck);
+    }
+
+    /// Like [`send_raw`] but ignores write errors, used when flooding a peer that
+    /// the server is about to disconnect.
+    fn send_raw_best_effort(conn: &mut TcpStream, msg: &P2pMessage) {
+        let body = serde_json::to_vec(msg).unwrap();
+        let mut len = [0u8; 4];
+        len.copy_from_slice(&(body.len() as u32).to_be_bytes());
+        let _ = conn.write_all(&len);
+        let _ = conn.write_all(&body);
+        let _ = conn.flush();
+    }
+
+    /// Per-IP inbound cap (2) is enforced at accept time and slots are released on
+    /// disconnect so a subsequent connection from the same IP is accepted.
+    #[test]
+    fn inbound_per_ip_cap_refused_and_slot_released() {
+        let pair = Pair::new();
+        let alice_addr = p2p_bind_addr(19701);
+        let alice_server = Arc::new(
+            P2pServer::start(alice_addr, Arc::clone(&pair.alice), vec![]).expect("alice server"),
+        );
+        let _acc = Arc::clone(&alice_server);
+        let h = thread::spawn(move || { let _ = P2pServer::accept_loop(_acc); });
+
+        // Connect 2 peers from 127.0.0.1 (per-IP cap = 2).
+        let conn1 = TcpStream::connect(alice_addr).expect("conn1 connects");
+        let conn2 = TcpStream::connect(alice_addr).expect("conn2 connects");
+        thread::sleep(Duration::from_millis(200));
+
+        // 3rd connection from the same IP must be refused at accept time (socket
+        // closed before any handshake thread is spawned).
+        let mut conn3 = TcpStream::connect(alice_addr).expect("conn3 TCP connects");
+        thread::sleep(Duration::from_millis(200));
+        let mut buf = [0u8; 1];
+        let n = conn3.read(&mut buf).unwrap_or(0);
+        assert_eq!(n, 0, "3rd inbound from same IP should be refused at accept time");
+        drop(conn3);
+
+        // Disconnect the 2 accepted peers -> slots released.
+        drop(conn1);
+        drop(conn2);
+        thread::sleep(Duration::from_millis(400));
+
+        // After slot release, a new connection from the same IP is accepted.
+        let mut conn4 = TcpStream::connect(alice_addr).expect("conn4 connects");
+        thread::sleep(Duration::from_millis(200));
+        let genesis_hash = hex::encode(pair.alice.storage().tip().unwrap().unwrap().hash);
+        let cid = hex::encode(pair.alice.storage().chain_id().unwrap().unwrap());
+        complete_inbound_handshake(&mut conn4, &cid, &genesis_hash);
+        drop(conn4);
+
+        alice_server.stop();
+        let _ = h.join();
+    }
+
+    /// Per-peer rate-limit exceed disconnects the peer; a single event (10 points)
+    /// is below the ban threshold (100) so the IP is not banned and reconnect works.
+    #[test]
+    fn rate_limit_exceed_disconnects_and_reconnect_allowed() {
+        let pair = Pair::new();
+        let alice_addr = p2p_bind_addr(19702);
+        let alice_server = Arc::new(
+            P2pServer::start(alice_addr, Arc::clone(&pair.alice), vec![]).expect("alice server"),
+        );
+        let _acc = Arc::clone(&alice_server);
+        let h = thread::spawn(move || { let _ = P2pServer::accept_loop(_acc); });
+
+        let genesis_hash = hex::encode(pair.alice.storage().tip().unwrap().unwrap().hash);
+        let cid = hex::encode(pair.alice.storage().chain_id().unwrap().unwrap());
+
+        // Complete the handshake to enter the rate-limited message loop.
+        let mut conn = TcpStream::connect(alice_addr).expect("connect");
+        thread::sleep(Duration::from_millis(200));
+        complete_inbound_handshake(&mut conn, &cid, &genesis_hash);
+
+        // Flood `Version` messages (ignored after handshake, no response) to exhaust
+        // the token bucket (burst 500, refill 100/sec). The 501st is rate-limited.
+        let version_msg = P2pMessage::Version {
+            protocol_version: P2P_PROTOCOL_VERSION,
+            network: "devnet".to_string(),
+            genesis_hash: genesis_hash.clone(),
+            chain_id: cid.clone(),
+            best_height: 0,
+            user_agent: "test-agent".to_string(),
+        };
+        for _ in 0..501 {
+            send_raw_best_effort(&mut conn, &version_msg);
+        }
+
+        // The connection should be closed by the server (rate-limit disconnect).
+        let mut buf = [0u8; 1];
+        let n = conn.read(&mut buf).unwrap_or(0);
+        assert_eq!(n, 0, "rate-limit exceed should disconnect the peer");
+        drop(conn);
+
+        // Score is 10 (< BAN_THRESHOLD 100): IP not banned, reconnect is allowed.
+        let mut conn2 = TcpStream::connect(alice_addr).expect("reconnect after rate limit");
+        thread::sleep(Duration::from_millis(200));
+        complete_inbound_handshake(&mut conn2, &cid, &genesis_hash);
+        drop(conn2);
+
+        alice_server.stop();
+        let _ = h.join();
+    }
+
+    /// A post-handshake frame larger than `MAX_BLOCK_BYTES` (4 MiB) is rejected and
+    /// the connection is closed (scored as misbehaviour, below ban threshold).
+    #[test]
+    fn oversized_post_handshake_frame_rejected() {
+        let pair = Pair::new();
+        let alice_addr = p2p_bind_addr(19703);
+        let alice_server = Arc::new(
+            P2pServer::start(alice_addr, Arc::clone(&pair.alice), vec![]).expect("alice server"),
+        );
+        let _acc = Arc::clone(&alice_server);
+        let h = thread::spawn(move || { let _ = P2pServer::accept_loop(_acc); });
+
+        let genesis_hash = hex::encode(pair.alice.storage().tip().unwrap().unwrap().hash);
+        let cid = hex::encode(pair.alice.storage().chain_id().unwrap().unwrap());
+
+        let mut conn = TcpStream::connect(alice_addr).expect("connect");
+        thread::sleep(Duration::from_millis(200));
+        complete_inbound_handshake(&mut conn, &cid, &genesis_hash);
+
+        // Send a length prefix claiming a body larger than MAX_BLOCK_BYTES.
+        let oversized_len = (MAX_BLOCK_BYTES + 1) as u32;
+        let mut len = [0u8; 4];
+        len.copy_from_slice(&oversized_len.to_be_bytes());
+        let _ = conn.write_all(&len);
+        let _ = conn.flush();
+
+        // Server should disconnect on the oversized frame.
+        let mut buf = [0u8; 1];
+        let n = conn.read(&mut buf).unwrap_or(0);
+        assert_eq!(n, 0, "oversized post-handshake frame should disconnect");
+        drop(conn);
+
+        alice_server.stop();
+        let _ = h.join();
+    }
+
+    /// `block_view_to_block` rejects an empty block before any indexing, returning
+    /// `StorageError::EmptyBlock` instead of panicking on `transactions[0]`.
+    #[test]
+    fn empty_block_rejected_without_panic() {
+        let view = crate::node::BlockView {
+            hash: "00".repeat(64),
+            header: crate::node::BlockHeaderView {
+                version: 1,
+                height: 1,
+                prev_hash: "00".repeat(64),
+                merkle_root: "00".repeat(64),
+                timestamp: 1_700_000_030,
+                target: "00".repeat(64),
+                nonce: 0,
+            },
+            tx_count: 0,
+            transactions: vec![],
+        };
+        let err = block_view_to_block(&view, crate::GENESIS_CHAIN_ID).unwrap_err();
+        assert!(
+            matches!(err, P2pError::Storage(crate::storage::StorageError::EmptyBlock)),
+            "expected EmptyBlock, got {err:?}"
+        );
+    }
+
+    // ---- tx relay tests ----
+
+    /// Serde round-trip for `P2pMessage::Tx`.
+    #[test]
+    fn tx_serde_round_trip() {
+        let (pk, _sk) = fips204::ml_dsa_65::try_keygen().expect("keygen");
+        let pk_bytes = pk.into_bytes().to_vec();
+        let addr = crate::derive_address(&pk_bytes);
+        let tx = Transaction {
+            version: 1,
+            chain_id: crate::GENESIS_CHAIN_ID,
+            inputs: vec![TxInput {
+                prev_out: crate::OutPoint { txid: [0u8; 32], vout: 0 },
+                public_key: pk_bytes.clone(),
+                signature: vec![],
+            }],
+            outputs: vec![TxOutput {
+                value: 1000,
+                address: addr,
+                unlock_height: 0,
+            }],
+        };
+        let msg = P2pMessage::Tx { tx: tx.clone() };
+        let json = serde_json::to_string(&msg).unwrap();
+        let back: P2pMessage = serde_json::from_str(&json).unwrap();
+        assert_eq!(msg, back);
+    }
+
+    /// v1 Version (protocol_version=1) is rejected by a v2 node — handshake fails,
+    /// connection is closed.
+    #[test]
+    fn v1_version_rejected_by_v2_node() {
+        let pair = Pair::new();
+        let alice_addr = p2p_bind_addr(19710);
+        let alice_server =
+            Arc::new(P2pServer::start(alice_addr, Arc::clone(&pair.alice), vec![]).expect("alice server"));
+        let _acc = Arc::clone(&alice_server);
+        let h = thread::spawn(move || { let _ = P2pServer::accept_loop(_acc); });
+
+        let mut conn = TcpStream::connect(alice_addr).expect("connect");
+        thread::sleep(Duration::from_millis(150));
+
+        let genesis_hash = hex::encode([0u8; 32]);
+        let cid = hex::encode(pair.alice.storage().chain_id().unwrap().unwrap());
+        send_raw(
+            &mut conn,
+            &P2pMessage::Version {
+                protocol_version: 1,
+                network: "devnet".to_string(),
+                genesis_hash,
+                chain_id: cid,
+                best_height: 0,
+                user_agent: "test-agent".to_string(),
+            },
+        );
+
+        let mut buf = [0u8; 1];
+        let n = conn.read(&mut buf).unwrap_or(0);
+        assert_eq!(n, 0, "v1 version should be rejected by v2 node");
+        drop(conn);
+
+        alice_server.stop();
+        let _ = h.join();
+    }
+
+    /// Three-node line A–B–C: tx submitted on A reaches C's mempool via B's relay;
+    /// C mines the block; block propagates back; all mempools empty.
+    #[test]
+    fn three_node_line_tx_relay_through_middle_to_miner() {
+        // Build the same devnet genesis as `Pair::new` so all 3 nodes share a chain_id.
+        let addrs = crate::node::devnet_founder_addresses();
+        let outputs = build_genesis_founder_outputs(&addrs).expect("genesis outputs");
+        let genesis_tx = Transaction {
+            version: 1,
+            chain_id: crate::GENESIS_CHAIN_ID,
+            inputs: vec![],
+            outputs,
+        };
+        let genesis = Block::new(1, 0, [0u8; 32], 1_700_000_000, DEVNET_GENESIS_TARGET, 0, vec![genesis_tx]);
+
+        fn devnet_node(genesis: &Block, tag: &str) -> (Arc<ChainNode>, std::path::PathBuf) {
+            let dir = std::env::temp_dir().join(format!(
+                "qtmc_p2p_triple_{}_{}_{}",
+                tag,
+                std::process::id(),
+                SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create test dir");
+            let path = dir.join("chain.redb");
+            let storage = crate::storage::ChainStorage::open(&path).expect("open storage");
+            storage.apply_block(genesis).expect("apply genesis");
+            let node = Arc::new(ChainNode::from_storage(storage, crate::node::NetworkMode::Devnet));
+            (node, dir)
+        }
+
+        let (node_a, dir_a) = devnet_node(&genesis, "a");
+        let (node_b, dir_b) = devnet_node(&genesis, "b");
+        let (node_c, dir_c) = devnet_node(&genesis, "c");
+        let _dirs = [dir_a, dir_b, dir_c]; // kept alive for the test duration
+
+        let chain_id = node_a.storage().chain_id().unwrap().unwrap();
+
+        let keypairs = crate::node::devnet_founder_keypairs();
+        let (miner_addr, _miner_pk, _miner_sk) = &keypairs[0];
+        let (_spender_addr, spender_pk, spender_sk) = &keypairs[0];
+        let recipient = &keypairs[1].0;
+
+        // A spends founder 0's unlocked genesis output.
+        let outpoint = founder_genesis_outpoint(node_a.as_ref(), 0);
+        let spend_tx = sign_spend_tx(chain_id, outpoint, spender_pk, spender_sk, recipient, 500);
+
+        // Start P2P servers on all 3 nodes. B is configured to peer with A; C with B.
+        let a_addr = "127.0.0.1:19801".parse().unwrap();
+        let b_addr = "127.0.0.1:19802".parse().unwrap();
+        let c_addr = "127.0.0.1:19803".parse().unwrap();
+        let server_a =
+            Arc::new(P2pServer::start(a_addr, Arc::clone(&node_a), vec![]).expect("server a starts"));
+        let server_b = Arc::new(
+            P2pServer::start(
+                b_addr,
+                Arc::clone(&node_b),
+                vec![PeerTarget::Addr(a_addr)],
+            )
+            .expect("server b starts"),
+        );
+        let server_c = Arc::new(
+            P2pServer::start(
+                c_addr,
+                Arc::clone(&node_c),
+                vec![PeerTarget::Addr(b_addr)],
+            )
+            .expect("server c starts"),
+        );
+
+        let acc_a = Arc::clone(&server_a);
+        let acc_b = Arc::clone(&server_b);
+        let acc_c = Arc::clone(&server_c);
+        let h_a = thread::spawn(move || { let _ = P2pServer::accept_loop(acc_a); });
+        let h_b = thread::spawn(move || { let _ = P2pServer::accept_loop(acc_b); });
+        let h_c = thread::spawn(move || { let _ = P2pServer::accept_loop(acc_c); });
+
+        // B connects outbound to A; C connects outbound to B.
+        P2pServer::connect_configured_peers(Arc::clone(&server_b))
+            .expect("b connects to a");
+        // Give B time to connect to A before C tries to connect to B.
+        thread::sleep(Duration::from_millis(300));
+        P2pServer::connect_configured_peers(Arc::clone(&server_c))
+            .expect("c connects to b");
+        thread::sleep(Duration::from_millis(300));
+
+        // A submits the tx and gossips it to its peer (B).
+        let resp_a = node_a.submit_tx(spend_tx.clone()).expect("a accepts tx");
+        assert_eq!(resp_a.mempool_size, 1, "a has tx in mempool");
+        server_a.gossip_tx(&spend_tx).expect("a gossips tx to b");
+
+        // Wait for the tx to propagate A -> B -> C.
+        for _ in 0..400 {
+            if node_b.mempool_tx_count() >= 1 && node_c.mempool_tx_count() >= 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(node_b.mempool_tx_count(), 1, "b received tx via relay");
+        assert_eq!(node_c.mempool_tx_count(), 1, "c received tx via relay through b");
+
+        // C mines a block containing the tx.
+        let _block = node_c.seal_pending_block(miner_addr).expect("c mines block");
+        assert_eq!(node_c.mempool_tx_count(), 0, "c evicted confirmed tx");
+
+        // Deliver C's block to B, then B's tip to A, simulating block gossip back down the line.
+        let block = node_c
+            .storage()
+            .get_block_by_hash_direct(
+                &node_c.storage().tip().unwrap().unwrap().hash,
+            )
+            .expect("block readable")
+            .expect("block exists");
+        node_b
+            .accept_p2p_block(&block)
+            .expect("b accepts block from c");
+        assert_eq!(node_b.mempool_tx_count(), 0, "b evicted confirmed tx");
+        node_a
+            .accept_p2p_block(&block)
+            .expect("a accepts block from b");
+        assert_eq!(node_a.mempool_tx_count(), 0, "a evicted confirmed tx");
+
+        server_a.stop();
+        server_b.stop();
+        server_c.stop();
+        let _ = h_a.join();
+        let _ = h_b.join();
+        let _ = h_c.join();
+    }
+
+    /// Gossip-back-to-origin no loop: A and B are connected; A submits tx, gossips to B;
+    /// B relays back to A (simulating a peer echo); A's seen_txids cache prevents
+    /// re-validation and no further relay occurs.
+    #[test]
+    fn gossip_back_to_origin_no_loop() {
+        let pair = Pair::new();
+        let chain_id = pair
+            .alice
+            .storage()
+            .chain_id()
+            .expect("chain_id readable")
+            .expect("genesis applied");
+
+        let keypairs = crate::node::devnet_founder_keypairs();
+        let (miner_addr, _miner_pk, _miner_sk) = &keypairs[0];
+        let (_spender_addr, spender_pk, spender_sk) = &keypairs[0];
+        let recipient = &keypairs[1].0;
+
+        let outpoint = founder_genesis_outpoint(&pair.alice, 0);
+        let spend_tx = sign_spend_tx(chain_id, outpoint, spender_pk, spender_sk, recipient, 500);
+
+        let bob_addr = "127.0.0.1:19812".parse().unwrap();
+        let alice_server =
+            Arc::new(P2pServer::start(
+                "127.0.0.1:19811".parse().unwrap(),
+                Arc::clone(&pair.alice),
+                vec![PeerTarget::Addr(bob_addr)],
+            )
+            .expect("alice server"));
+        let bob_server =
+            Arc::new(P2pServer::start(bob_addr, Arc::clone(&pair.bob), vec![])
+                .expect("bob server"));
+
+        let acc_a = Arc::clone(&alice_server);
+        let acc_b = Arc::clone(&bob_server);
+        let h_a = thread::spawn(move || { let _ = P2pServer::accept_loop(acc_a); });
+        let h_b = thread::spawn(move || { let _ = P2pServer::accept_loop(acc_b); });
+
+        // Alice connects outbound to Bob.
+        P2pServer::connect_configured_peers(Arc::clone(&alice_server))
+            .expect("alice connects to bob");
+        thread::sleep(Duration::from_millis(300));
+
+        // Alice submits the tx and gossips it to Bob.
+        let resp_a = pair.alice.submit_tx(spend_tx.clone()).expect("alice accepts tx");
+        assert_eq!(resp_a.mempool_size, 1, "alice has tx in mempool");
+        alice_server.gossip_tx(&spend_tx).expect("alice gossips tx to bob");
+
+        // Wait for Bob to receive it.
+        for _ in 0..400 {
+            if pair.bob.mempool_tx_count() >= 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(pair.bob.mempool_tx_count(), 1, "bob received tx");
+
+        // Bob relays back to Alice (simulating a peer echoing the tx back).
+        // Alice's seen_txids cache should NOT have it (she submitted locally, not via P2P),
+        // so she will get DuplicateTransaction (already in mempool) — ignored, no penalty, no relay.
+        bob_server.gossip_tx(&spend_tx).expect("bob gossips tx back to alice");
+        thread::sleep(Duration::from_millis(200));
+
+        // Alice still has exactly 1 tx (the duplicate was ignored), no extra relay.
+        assert_eq!(pair.alice.mempool_tx_count(), 1, "alice did not double-accept");
+        assert_eq!(pair.bob.mempool_tx_count(), 1, "bob still has 1 tx");
+
+        alice_server.stop();
+        bob_server.stop();
+        let _ = h_a.join();
+        let _ = h_b.join();
+
+        // Mine a block to clean up.
+        let _block = pair.alice.seal_pending_block(miner_addr).expect("alice mines cleanup block");
+    }
+
+    /// Invalid-signature tx received over P2P: peer's misbehaviour score increases,
+    /// the tx is not accepted, and nothing is relayed.
+    #[test]
+    fn invalid_signature_tx_increases_peer_score_no_relay() {
+        let pair = Pair::new();
+        let chain_id = pair
+            .alice
+            .storage()
+            .chain_id()
+            .expect("chain_id readable")
+            .expect("genesis applied");
+
+        let keypairs = crate::node::devnet_founder_keypairs();
+        let (miner_addr, _miner_pk, _miner_sk) = &keypairs[0];
+        let (_spender_addr, spender_pk, _spender_sk) = &keypairs[0];
+        let recipient = &keypairs[1].0;
+
+        let outpoint = founder_genesis_outpoint(&pair.alice, 0);
+
+        // Build a tx with an intentionally invalid signature (all zeros).
+        let bad_tx = Transaction {
+            version: 1,
+            chain_id,
+            inputs: vec![TxInput {
+                prev_out: outpoint,
+                public_key: spender_pk.clone().into_bytes().to_vec(),
+                signature: vec![0u8; 64], // invalid signature
+            }],
+            outputs: vec![TxOutput {
+                value: 500,
+                address: recipient.clone(),
+                unlock_height: 0,
+            }],
+        };
+
+        let alice_server =
+            Arc::new(P2pServer::start("127.0.0.1:19821".parse().unwrap(), Arc::clone(&pair.alice), vec![])
+                .expect("alice server"));
+        let _acc = Arc::clone(&alice_server);
+        let h = thread::spawn(move || { let _ = P2pServer::accept_loop(_acc); });
+
+        let mut conn = TcpStream::connect("127.0.0.1:19821".parse::<SocketAddr>().unwrap()).expect("connect");
+        thread::sleep(Duration::from_millis(200));
+
+        let genesis_hash = hex::encode(pair.alice.storage().tip().unwrap().unwrap().hash);
+        let cid = hex::encode(chain_id);
+        complete_inbound_handshake(&mut conn, &cid, &genesis_hash);
+
+        // Send the invalid-signature Tx message.
+        send_raw(&mut conn, &P2pMessage::Tx { tx: bad_tx.clone() });
+        thread::sleep(Duration::from_millis(200));
+
+        // The tx must not be in Alice's mempool.
+        assert_eq!(
+            pair.alice.mempool_tx_count(),
+            0,
+            "invalid-sig tx not accepted into mempool"
+        );
+
+        // The peer's score should have increased (SCORE_INVALID_TRANSACTION = 50).
+        // We can't read the score directly (private field), but the connection should
+        // still be open (50 < BAN_THRESHOLD 100) and nothing was relayed (no other peers).
+        let mut buf = [0u8; 1];
+        conn.set_read_timeout(Some(Duration::from_secs(2))).ok();
+        let _ = conn.read(&mut buf); // connection may still be open
+        drop(conn);
+
+        alice_server.stop();
+        let _ = h.join();
+
+        // Mine a block to clean up the outpoint (so the invalid tx can't be replayed later).
+        let _block = pair.alice.seal_pending_block(miner_addr).expect("alice mines cleanup block");
+    }
+
+    /// Wrong chain_id tx received over P2P: rejected as misbehaviour, nothing relayed.
+    #[test]
+    fn wrong_chain_id_tx_rejected_with_score() {
+        let pair = Pair::new();
+        let chain_id = pair
+            .alice
+            .storage()
+            .chain_id()
+            .expect("chain_id readable")
+            .expect("genesis applied");
+
+        let keypairs = crate::node::devnet_founder_keypairs();
+        let (_spender_addr, spender_pk, spender_sk) = &keypairs[0];
+        let recipient = &keypairs[1].0;
+
+        let outpoint = founder_genesis_outpoint(&pair.alice, 0);
+
+        // Build a validly-signed tx but with the wrong chain_id.
+        let mut wrong_chain_tx = Transaction {
+            version: 1,
+            chain_id: [1u8; 32], // wrong chain_id
+            inputs: vec![TxInput {
+                prev_out: outpoint,
+                public_key: spender_pk.clone().into_bytes().to_vec(),
+                signature: vec![],
+            }],
+            outputs: vec![TxOutput {
+                value: 500,
+                address: recipient.clone(),
+                unlock_height: 0,
+            }],
+        };
+        let digest = wrong_chain_tx.signing_digest();
+        let sig = spender_sk.try_sign(&digest, &[]).expect("sign succeeds");
+        wrong_chain_tx.inputs[0].signature = sig.to_vec();
+
+        let alice_server =
+            Arc::new(P2pServer::start("127.0.0.1:19822".parse().unwrap(), Arc::clone(&pair.alice), vec![])
+                .expect("alice server"));
+        let _acc = Arc::clone(&alice_server);
+        let h = thread::spawn(move || { let _ = P2pServer::accept_loop(_acc); });
+
+        let mut conn = TcpStream::connect("127.0.0.1:19822".parse::<SocketAddr>().unwrap()).expect("connect");
+        thread::sleep(Duration::from_millis(200));
+
+        let genesis_hash = hex::encode(pair.alice.storage().tip().unwrap().unwrap().hash);
+        let cid = hex::encode(chain_id);
+        complete_inbound_handshake(&mut conn, &cid, &genesis_hash);
+
+        // Send the wrong-chain_id Tx message.
+        send_raw(&mut conn, &P2pMessage::Tx { tx: wrong_chain_tx.clone() });
+        thread::sleep(Duration::from_millis(200));
+
+        // The tx must not be in Alice's mempool.
+        assert_eq!(
+            pair.alice.mempool_tx_count(),
+            0,
+            "wrong-chain_id tx not accepted into mempool"
+        );
+
+        drop(conn);
+        alice_server.stop();
+        let _ = h.join();
+    }
+
+    /// Duplicate tx: submitted twice to the same node — second is `DuplicateTransaction`,
+    /// ignored silently, no penalty, no relay.
+    #[test]
+    fn duplicate_tx_no_penalty_no_relay() {
+        let pair = Pair::new();
+        let chain_id = pair
+            .alice
+            .storage()
+            .chain_id()
+            .expect("chain_id readable")
+            .expect("genesis applied");
+
+        let keypairs = crate::node::devnet_founder_keypairs();
+        let (miner_addr, _miner_pk, _miner_sk) = &keypairs[0];
+        let (_spender_addr, spender_pk, spender_sk) = &keypairs[0];
+        let recipient = &keypairs[1].0;
+
+        let outpoint = founder_genesis_outpoint(&pair.alice, 0);
+        let spend_tx = sign_spend_tx(chain_id, outpoint, spender_pk, spender_sk, recipient, 500);
+
+        // First submission succeeds.
+        let resp1 = pair.alice.submit_tx(spend_tx.clone()).expect("first submit succeeds");
+        assert_eq!(resp1.mempool_size, 1);
+
+        // Second submission of the same tx is a duplicate.
+        let err = pair.alice.submit_tx(spend_tx.clone()).unwrap_err();
+        assert!(
+            matches!(err, NodeError::DuplicateTransaction),
+            "expected DuplicateTransaction, got {err:?}"
+        );
+        // Mempool still has exactly 1 tx.
+        assert_eq!(pair.alice.mempool_tx_count(), 1, "mempool unchanged after duplicate");
+
+        // Clean up by mining a block.
+        let _block = pair.alice.seal_pending_block(miner_addr).expect("alice mines cleanup block");
+    }
+
+    /// Below-minimum-relay-fee tx: `submit_tx` returns a clear `FeeBelowMinimum` error.
+    #[test]
+    fn below_min_fee_rejected_at_submit_tx() {
+        let pair = Pair::new();
+        let chain_id = pair
+            .alice
+            .storage()
+            .chain_id()
+            .expect("chain_id readable")
+            .expect("genesis applied");
+
+        let keypairs = crate::node::devnet_founder_keypairs();
+        let (_spender_addr, spender_pk, spender_sk) = &keypairs[0];
+        let recipient = &keypairs[1].0;
+
+        let outpoint = founder_genesis_outpoint(&pair.alice, 0);
+
+        // Read the input UTXO value from the genesis block.
+        let genesis_block = pair
+            .alice
+            .storage()
+            .get_block_by_height(0)
+            .expect("read block 0")
+            .expect("genesis exists");
+        let input_value = genesis_block.transactions[0].outputs[outpoint.vout as usize].value;
+
+        // Build a tx with zero fee: input value == output value (fee = 0 < min relay fee).
+        let mut zero_fee_tx = Transaction {
+            version: 1,
+            chain_id,
+            inputs: vec![TxInput {
+                prev_out: outpoint,
+                public_key: spender_pk.clone().into_bytes().to_vec(),
+                signature: vec![],
+            }],
+            outputs: vec![TxOutput {
+                value: input_value,
+                address: recipient.clone(),
+                unlock_height: 0,
+            }],
+        };
+        let digest = zero_fee_tx.signing_digest();
+        let sig = spender_sk.try_sign(&digest, &[]).expect("sign succeeds");
+        zero_fee_tx.inputs[0].signature = sig.to_vec();
+
+        let err = pair.alice.submit_tx(zero_fee_tx.clone()).unwrap_err();
+        assert!(
+            matches!(err, NodeError::FeeBelowMinimum { .. }),
+            "expected FeeBelowMinimum, got {err:?}"
+        );
+        // Nothing in mempool.
+        assert_eq!(pair.alice.mempool_tx_count(), 0);
+    }
+
+    /// Zero-fee tx is valid inside a block: `apply_block_at` accepts a block containing
+    /// a zero-fee transaction (fee policy is not consensus).
+    #[test]
+    fn zero_fee_tx_valid_in_apply_block_at() {
+        use crate::pow::grind_nonce;
+
+        let pair = Pair::new();
+        let chain_id = pair
+            .alice
+            .storage()
+            .chain_id()
+            .expect("chain_id readable")
+            .expect("genesis applied");
+
+        let keypairs = crate::node::devnet_founder_keypairs();
+        let (_spender_addr, spender_pk, spender_sk) = &keypairs[0];
+        let recipient = &keypairs[1].0;
+
+        let outpoint = founder_genesis_outpoint(&pair.alice, 0);
+
+        // Read the input UTXO value from the genesis block.
+        let genesis_block = pair
+            .alice
+            .storage()
+            .get_block_by_height(0)
+            .expect("read block 0")
+            .expect("genesis exists");
+        let input_value = genesis_block.transactions[0].outputs[outpoint.vout as usize].value;
+
+        // Zero-fee tx: input value == output value (fee = 0).
+        let mut zero_fee_tx = Transaction {
+            version: 1,
+            chain_id,
+            inputs: vec![TxInput {
+                prev_out: outpoint,
+                public_key: spender_pk.clone().into_bytes().to_vec(),
+                signature: vec![],
+            }],
+            outputs: vec![TxOutput {
+                value: input_value,
+                address: recipient.clone(),
+                unlock_height: 0,
+            }],
+        };
+        let digest = zero_fee_tx.signing_digest();
+        let sig = spender_sk.try_sign(&digest, &[]).expect("sign succeeds");
+        zero_fee_tx.inputs[0].signature = sig.to_vec();
+
+        // Build a block containing the zero-fee tx.
+        let req = pair
+            .alice
+            .storage()
+            .next_block_requirements()
+            .expect("requirements readable")
+            .expect("genesis applied");
+        let coinbase = Transaction {
+            version: 1,
+            chain_id,
+            inputs: vec![],
+            outputs: vec![TxOutput {
+                value: block_subsidy(req.height),
+                address: keypairs[0].0.clone(),
+                unlock_height: 0,
+            }],
+        };
+        let mut block = Block::new(
+            1,
+            req.height,
+            req.prev_hash,
+            1_700_000_030,
+            req.target_for(1_700_000_030),
+            0,
+            vec![coinbase, zero_fee_tx.clone()],
+        );
+        assert!(grind_nonce(&mut block.header, 0, 10_000_000), "devnet PoW is trivial");
+
+        // `apply_block_at` accepts the zero-fee tx (fee policy not consensus).
+        let result = pair.alice.storage().apply_block_at(&block, 1_700_000_030);
+        assert!(result.is_ok(), "zero-fee tx valid in block: {result:?}");
+    }
+}

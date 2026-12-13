@@ -1,0 +1,28 @@
+# Minimal single-node setup. RPC stays on loopback inside the container.
+# Connects to the public seed by default; override with QTMC_PEER=host:port. To mine, see README.
+services:
+  qtmc-node:
+    build: .
+    image: qtmc-node:local
+    restart: unless-stopped
+    command:
+      - --data-dir
+      - /data
+      - --rpc-bind
+      - 127.0.0.1:9332
+      - --peer
+      - ${QTMC_PEER:-seed1.qtmc.polyhoo.com:9333}
+    ports:
+      - "9333:9333"
+    volumes:
+      - qtmc-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  qtmc-data:

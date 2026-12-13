@@ -1,0 +1,17 @@
+{
+  "network": "mainnet",
+  "genesis_timestamp": 1797092312,
+  "founder_addresses": [
+    "qtmc1528485e4837994fc177a9095f3f72ba1de3e3525",
+    "qtmc156a58ec3e5e9486f976d6fbc0f792d83fa7be126",
+    "qtmc101627af101cb1b37819d7ddaf75b806037aa6818",
+    "qtmc198d067ffbfa43b71105865fa934f511219024fdc",
+    "qtmc100c7098123815d13a0828d509f98e6f5a69a6f32",
+    "qtmc1e5f5d799a282a436953cdb24dbcb1afcdb712989",
+    "qtmc155b87992dbd800800156d5bd90c8c989b0ccc939",
+    "qtmc18ab3a2f8c617220500793e6ae308fb2d75d2f2af",
+    "qtmc1c8189683bb6b95197eff5948e798a0fc25d90245",
+    "qtmc1016ff786e37f54f3233ee49cbce41442c674ed61"
+  ],
+  "expected_block0_hash": "709f4daf2412e5b7129838fb736639c9ddc8af3076cbf9cf14e1409f5d70e82c"
+}

@@ -1,0 +1,109 @@
+# Quantum Cash (QTMC)
+
+Quantum Cash is a transparent, post-quantum Layer-1 cryptocurrency. Every transaction is signed with **ML-DSA-65 (NIST FIPS 204)**, a lattice signature scheme designed to stay secure against quantum computers. Blocks are produced by SHA3-256 proof-of-work every ~30 seconds.
+
+- **Ticker:** QTMC · **Max supply:** 21,000,000 · **Decimals:** 8 (1 QTMC = 100,000,000 base units)
+- **Signatures:** ML-DSA-65 via the pure-Rust [`fips204`](https://crates.io/crates/fips204) crate · **Hashing:** SHA-256 / SHA3-256
+- **Ledger:** transparent UTXO model, no admin, pause or freeze keys
+- **Written in:** Rust, `#![forbid(unsafe_code)]`
+- **License:** Apache-2.0
+
+Full protocol rules are in [PROTOCOL.md](PROTOCOL.md).
+
+## What's in this repository
+
+One Rust crate builds three programs:
+
+| Binary | What it does |
+|---|---|
+| `qtmc-node` | Full node: validates and stores the chain, P2P on port 9333, local JSON-RPC on `127.0.0.1:9332`, optional miner |
+| `qtmc-wallet` | Command-line wallet: create a keystore, check balance, send QTMC. Keys never leave your machine. |
+| `qtmc-mcp-wallet` | Local MCP (Model Context Protocol) wallet server over stdio, so an AI assistant can query balances and prepare transfers that you sign locally |
+
+## Build
+
+Requires Rust 1.85 or newer.
+
+```bash
+cargo build --release
+# binaries in target/release/: qtmc-node, qtmc-wallet, qtmc-mcp-wallet
+cargo test
+```
+
+Or build the node image with Docker: `docker build -t qtmc-node:local .`
+
+## Run a node
+
+```bash
+./target/release/qtmc-node --data-dir ./data --peer seed1.qtmc.polyhoo.com:9333
+```
+
+On first start the node builds mainnet Block 0 from the genesis file compiled into the binary, checks it against the expected hash `709f4daf2412e5b7129838fb736639c9ddc8af3076cbf9cf14e1409f5d70e82c`, then syncs the chain from its peers. No manifest or extra files are needed.
+
+With Docker:
+
+```bash
+docker run -d --name qtmc-node --restart unless-stopped \
+  -p 9333:9333 -v qtmc-data:/data qtmc-node:local \
+  --data-dir /data --rpc-bind 127.0.0.1:9332 --peer seed1.qtmc.polyhoo.com:9333
+```
+
+or simply `docker compose up -d` (it peers with seed1 by default; set `QTMC_PEER=host:port` to use another seed).
+
+- Open TCP **9333** if you want other nodes to connect to you (optional; outbound-only nodes work fine).
+- The JSON-RPC server only binds to loopback. Never expose port 9332 to the internet.
+- `--peer` accepts an IP or a DNS name and can be repeated.
+
+### Seed nodes
+
+Public seed nodes (P2P port 9333):
+
+| Seed | Address |
+|---|---|
+| seed1 | `seed1.qtmc.polyhoo.com:9333` |
+
+Use one or more as `--peer`. More seeds will be added here as the network grows.
+
+## Mine
+
+Add `--mine <your qtmc1… address>` to the node command. Block rewards (currently 2.27864583 QTMC per block, halving every 4 years) become spendable after 100 blocks.
+
+```bash
+./target/release/qtmc-node --data-dir ./data --peer seed1.qtmc.polyhoo.com:9333 --mine <your-qtmc1-address>
+```
+
+## Wallet
+
+```bash
+# create a new encrypted keystore (asks for a passphrase)
+qtmc-wallet keygen --out my-wallet.json
+qtmc-wallet address --keystore my-wallet.json
+
+# balance and send (talks to your local node's RPC)
+qtmc-wallet balance --keystore my-wallet.json
+qtmc-wallet send --keystore my-wallet.json --to <qtmc1…> --amount 100000000
+```
+
+`--amount` is in base units (100000000 = 1 QTMC). The fee is computed automatically at the minimum relay fee of 1 base unit per byte, about 0.000055 QTMC for a normal send. Use `--fee-rate <units/byte>` to pay more, or `--fee <units>` to set it exactly.
+
+**Back up your wallet.** The keystore file is encrypted with your passphrase (Argon2id + AES-256-GCM). You need **both** the file and the passphrase to spend. Keep a copy of the file offline (for example on an encrypted USB drive) and store the passphrase separately. If you lose either one, the coins cannot be recovered by anyone.
+
+## MCP wallet (for AI assistants)
+
+`qtmc-mcp-wallet --rpc-url http://127.0.0.1:9332` speaks MCP over stdio. Tools: `get_chain_info`, `get_balance`, `get_utxos`, `validate_address`, `create_and_sign_transfer`, `submit_transfer`. Signing happens locally inside this process; nothing secret is sent over the network.
+
+## Tokenomics
+
+- **Public emission (90%, 18.9M QTMC):** block rewards of 2.27864583 QTMC, halving every 4,147,200 blocks (~4 years).
+- **Founder allocation (10%, 2.1M QTMC):** created in Block 0 across 10 wallets. 2% of supply was liquid at genesis; the remaining 8% unlocks linearly over 12 months, enforced by consensus (`unlock_height`).
+- No pre-sale, no admin keys, no ability to freeze or reverse transactions.
+
+## Security
+
+See [SECURITY.md](SECURITY.md) for how to report a vulnerability.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).
+
+This software is provided "as is", without warranty of any kind. Cryptocurrency carries real financial risk; nothing in this repository is investment advice.

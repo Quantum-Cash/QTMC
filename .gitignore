@@ -1,0 +1,11 @@
+/target/
+**/*.rs.bk
+/data/
+*.redb
+
+# Wallet keystores and secrets: never commit
+*.keystore
+*wallet*.json
+!genesis/*.json
+.env
+.env.*
