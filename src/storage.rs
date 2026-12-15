@@ -226,6 +226,14 @@ impl ChainStorage {
     }
 
     /// Fetch a persisted block by its 32-byte header hash.
+    /// Height of `hash` on the ACTIVE chain (hash->height index only, no block read).
+    /// `None` for unknown or side-chain blocks.
+    pub fn active_height_of(&self, hash: &[u8; 32]) -> Result<Option<u64>, StorageError> {
+        let read_txn = self.db.begin_read()?;
+        let hash_idx = read_txn.open_table(BLOCK_HASH_TO_HEIGHT)?;
+        Ok(hash_idx.get(hash)?.map(|g| g.value()))
+    }
+
     pub fn get_block_by_hash(&self, hash: &[u8; 32]) -> Result<Option<Block>, StorageError> {
         let read_txn = self.db.begin_read()?;
         let hash_idx = read_txn.open_table(BLOCK_HASH_TO_HEIGHT)?;
@@ -2538,6 +2546,14 @@ mod tests {
         assert!(storage.get_block_by_hash(&s5.hash()).unwrap().is_some());
         assert!(storage.get_block_by_hash_direct(&b3.hash()).unwrap().is_some());
         assert_eq!(storage.get_block_by_hash(&b3.hash()).unwrap(), None);
+
+        // `active_height_of` (used by the P2P block locator) follows the active chain only.
+        assert_eq!(storage.active_height_of(&genesis.hash()).unwrap(), Some(0));
+        assert_eq!(storage.active_height_of(&b1.hash()).unwrap(), Some(1));
+        assert_eq!(storage.active_height_of(&s5.hash()).unwrap(), Some(5));
+        assert_eq!(storage.active_height_of(&b3.hash()).unwrap(), None);
+        assert_eq!(storage.active_height_of(&b2.hash()).unwrap(), None);
+        assert_eq!(storage.active_height_of(&[7u8; 32]).unwrap(), None);
     }
 
     #[test]

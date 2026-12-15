@@ -308,6 +308,10 @@ fn dispatch_method(
     node: &ChainNode,
 ) -> Result<Value, (i64, String)> {
     match method {
+        "get_supply_stats" => {
+            let stats = node.get_supply_stats().map_err(map_node_err)?;
+            to_value(stats)
+        }
         "get_chain_info" => {
             let info = node.get_chain_info().map_err(map_node_err)?;
             to_value(info)

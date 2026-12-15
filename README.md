@@ -64,6 +64,22 @@ Public seed nodes (P2P port 9333):
 
 Use one or more as `--peer`. More seeds will be added here as the network grows.
 
+### Upgrading
+
+**v0.1.1 (recommended for every node, especially miners).** Fixes chain sync after a fork: a v0.1.0
+node that ended up on a different branch than its peer could reject the peer's Block 0, disconnect
+and redial in a loop, and never rejoin the network. v0.1.1 finds the common ancestor with a block
+locator, re-joins the chain with the most work automatically, ignores blocks it already has, and
+backs off when a peer keeps failing. It also adds a read-only `get_supply_stats` RPC (supply,
+circulating, halving countdown, difficulty, hashrate). v0.1.1 talks to v0.1.0 peers; no chain
+reset is needed.
+
+```bash
+git pull && cargo build --release     # or: docker compose build && docker compose up -d
+```
+
+Your data directory is kept. Restart the node after rebuilding.
+
 ## Mine
 
 Add `--mine <your qtmc1… address>` to the node command. Block rewards (currently 2.27864583 QTMC per block, halving every 4 years) become spendable after 100 blocks.

@@ -139,6 +139,62 @@ pub fn median_time_past(timestamps: &[u64]) -> u64 {
     v[v.len() / 2]
 }
 
+/// Convert a 256-bit big-endian target to an `f64` approximation.
+///
+/// Preserves the top 53 bits of precision (the f64 mantissa) and scales by the
+/// power-of-two exponent of the most significant set bit. Returns `0.0` for a
+/// zero target.
+///
+/// Works directly on the byte array (no `u128` accumulation) so shifting by more
+/// than 128 bits — which occurs for targets near `POW_LIMIT` — cannot panic.
+pub fn target_to_f64(target: &Target) -> f64 {
+    // Most significant set bit position (0 = LSB, 255 = MSB).
+    let msb = target
+        .iter()
+        .enumerate()
+        .find_map(|(i, &b)| {
+            if b == 0 {
+                None
+            } else {
+                Some((31 - i) * 8 + (7 - b.leading_zeros() as usize))
+            }
+        });
+    let Some(msb) = msb else {
+        return 0.0;
+    };
+
+    // Shift right so the top 53 bits become the mantissa.
+    let shift = msb.saturating_sub(52);
+
+    // Collect bits [shift, msb] (top 53 bits, or fewer if msb < 53) as an integer.
+    let mut mantissa: u64 = 0;
+    for bit in (shift..=msb).rev() {
+        let byte_idx = 31 - bit / 8;
+        let bit_in_byte = bit % 8;
+        let bit_val = (target[byte_idx] >> bit_in_byte) & 1;
+        mantissa = (mantissa << 1) | (bit_val as u64);
+    }
+
+    let mantissa_f = mantissa as f64;
+    if shift == 0 {
+        mantissa_f
+    } else {
+        mantissa_f * 2.0f64.powi(shift as i32)
+    }
+}
+
+/// Difficulty relative to [`POW_LIMIT`]: `POW_LIMIT / target` as `f64`.
+///
+/// Returns `f64::INFINITY` for a zero target, which never occurs in consensus
+/// because targets are never zero.
+pub fn difficulty_from_target(target: &Target) -> f64 {
+    let t = target_to_f64(target);
+    if t == 0.0 {
+        return f64::INFINITY;
+    }
+    target_to_f64(&POW_LIMIT) / t
+}
+
 /// Grind `header.nonce` from `start_nonce` for up to `max_iters` attempts.
 /// Returns true (with `header.nonce` set) once the PoW hash meets `header.target`.
 pub fn grind_nonce(header: &mut BlockHeader, start_nonce: u64, max_iters: u64) -> bool {
@@ -266,6 +322,48 @@ mod tests {
         assert_eq!(median_time_past(&[9, 1, 5]), 5);
         assert_eq!(median_time_past(&[1, 2, 3, 4]), 3);
         assert_eq!(median_time_past(&[11, 3, 7, 1, 9, 5, 13, 2, 8, 4, 6]), 6);
+    }
+
+    #[test]
+    fn target_to_f64_zero_is_zero() {
+        assert_eq!(target_to_f64(&[0u8; 32]), 0.0);
+    }
+
+    #[test]
+    fn target_to_f64_small_value_exact() {
+        let mut t = [0u8; 32];
+        t[31] = 123; // fits in u8
+        assert_eq!(target_to_f64(&t), 123.0);
+    }
+
+    #[test]
+    fn target_to_f64_pow_limit_near_2pow252() {
+        let v = target_to_f64(&POW_LIMIT);
+        let expected = 2.0f64.powi(252);
+        // POW_LIMIT = 2^252 - 1; top-53-bit approximation is within one ulp.
+        assert!((v - expected).abs() <= expected * 2.0f64.powi(-52));
+    }
+
+    #[test]
+    fn difficulty_is_one_at_pow_limit() {
+        assert_eq!(difficulty_from_target(&POW_LIMIT), 1.0);
+    }
+
+    #[test]
+    fn difficulty_matches_leading_zero_bits() {
+        // MAINNET_GENESIS_TARGET has 23 leading zero bits vs POW_LIMIT's 4,
+        // so difficulty ≈ 2^(23-4) = 2^19 = 524,288.
+        let d = difficulty_from_target(&MAINNET_GENESIS_TARGET);
+        assert!((d - 524_288.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn difficulty_grows_as_target_shrinks() {
+        let mut easy = [0u8; 32];
+        easy[31] = 1;
+        let mut harder = [0u8; 32];
+        harder[30] = 1; // twice as large -> half the difficulty
+        assert!(difficulty_from_target(&easy) > difficulty_from_target(&harder));
     }
 
     /// Single-core SHA3-256 PoW throughput probe used to calibrate the mainnet genesis target.

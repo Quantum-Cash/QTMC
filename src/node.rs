@@ -13,12 +13,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as Sha2Digest, Sha256};
 use thiserror::Error;
 
-use crate::pow::{grind_nonce, DEVNET_GENESIS_TARGET};
+use crate::pow::{difficulty_from_target, grind_nonce, target_to_f64, DEVNET_GENESIS_TARGET};
 use crate::storage::{ChainStorage, ChainReorg, StorageError};
 use crate::{
     block_subsidy, chain_id_from_genesis_hash, derive_address,
     is_valid_address, validate_spend, Block, ConsensusError, OutPoint, Transaction, TxOutput,
-    FOUNDER_WALLET_COUNT, MAX_SUPPLY_UNITS,
+    BLOCKS_PER_MONTH, COINBASE_MATURITY, FOUNDER_MONTHLY_TRANCHE_UNITS, FOUNDER_WALLET_COUNT,
+    HALVING_INTERVAL_BLOCKS, MAX_SUPPLY_UNITS, VESTING_MONTHS,
 };
 
 /// Nonce attempts between stop/tip/refresh checks while mining.
@@ -363,6 +364,38 @@ pub struct BlockHeaderView {
     pub nonce: u64,
 }
 
+impl BlockHeaderView {
+    /// Deterministic SHA-256 block id (header hash), mirroring [`crate::BlockHeader::hash`].
+    /// The view fields are hex-encoded, so they are decoded before hashing.
+    pub fn hash(&self) -> Result<[u8; 32], crate::node::NodeError> {
+        let prev_hash = decode_hex32(&self.prev_hash, "prev_hash")?;
+        let merkle_root = decode_hex32(&self.merkle_root, "merkle_root")?;
+        let target = decode_hex32(&self.target, "target")?;
+        let mut hasher = Sha256::new();
+        hasher.update(b"QTMC_BLOCK_V2");
+        hasher.update(self.version.to_le_bytes());
+        hasher.update(self.height.to_le_bytes());
+        hasher.update(prev_hash);
+        hasher.update(merkle_root);
+        hasher.update(self.timestamp.to_le_bytes());
+        hasher.update(target);
+        hasher.update(self.nonce.to_le_bytes());
+        Ok(hasher.finalize().into())
+    }
+}
+
+/// Decode a hex-encoded 32-byte value into `[u8; 32]`.
+fn decode_hex32(hex_str: &str, field: &'static str) -> Result<[u8; 32], crate::node::NodeError> {
+    let bytes = hex::decode(hex_str)
+        .map_err(|e| crate::node::NodeError::InvalidHex { field, reason: e.to_string() })?;
+    bytes
+        .try_into()
+        .map_err(|_| crate::node::NodeError::InvalidHex {
+            field,
+            reason: "must be 32 bytes".to_string(),
+        })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TxInputView {
     pub prev_txid: String,
@@ -487,6 +520,36 @@ pub struct SubmitTxResponse {
     pub mempool_size: usize,
 }
 
+/// Read-only network/supply/vesting/halving/difficulty stats in one cheap call.
+/// All amounts are in base units (`1 coin = 10^8` base units); floats are `f64`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SupplyStatsResponse {
+    pub network: String,
+    pub tip_height: u64,
+    pub tip_hash: String,
+    pub tip_timestamp: u64,
+    pub max_supply_units: u64,
+    pub total_minted_units: u64,
+    pub premine_units: u64,
+    pub mined_pow_units: u64,
+    pub remaining_units: u64,
+    pub founder_locked_units: u64,
+    pub immature_coinbase_units: u64,
+    pub circulating_units: u64,
+    pub current_subsidy_units: u64,
+    pub halving_interval_blocks: u64,
+    pub halvings_done: u64,
+    pub next_halving_height: u64,
+    pub blocks_to_next_halving: u64,
+    pub next_founder_unlock_height: Option<u64>,
+    pub next_founder_unlock_units: u64,
+    pub current_target: String,
+    pub difficulty: f64,
+    pub avg_block_time_secs: Option<f64>,
+    pub est_hashrate_hps: Option<f64>,
+    pub stats_window_blocks: u64,
+}
+
 /// Stateful Quantum Cash node coordinating `ChainStorage` and the in-memory mempool.
 pub struct ChainNode {
     storage: ChainStorage,
@@ -505,6 +568,8 @@ pub struct ChainNode {
     /// Channel used to relay accepted transactions to the P2P server for gossip.
     /// `None` unless wired via [`ChainNode::with_relay_tx`] in `main.rs`.
     relay_tx: Option<mpsc::Sender<Transaction>>,
+    /// Tip-hash keyed cache for `get_supply_stats`. Recomputed only when the tip changes.
+    supply_stats_cache: Mutex<Option<([u8; 32], SupplyStatsResponse)>>,
 }
 
 impl ChainNode {
@@ -522,6 +587,7 @@ impl ChainNode {
             max_block_txs: crate::MAX_BLOCK_TXS,
             max_block_bytes: crate::MAX_BLOCK_BYTES,
             relay_tx: None,
+            supply_stats_cache: Mutex::new(None),
         })
     }
 
@@ -548,6 +614,7 @@ impl ChainNode {
             max_block_txs,
             max_block_bytes,
             relay_tx: None,
+            supply_stats_cache: Mutex::new(None),
         })
     }
 
@@ -565,6 +632,7 @@ impl ChainNode {
             max_block_txs: crate::MAX_BLOCK_TXS,
             max_block_bytes: crate::MAX_BLOCK_BYTES,
             relay_tx: None,
+            supply_stats_cache: Mutex::new(None),
         }
     }
 
@@ -714,6 +782,183 @@ impl ChainNode {
             max_supply_units: MAX_SUPPLY_UNITS,
             mempool_size,
         })
+    }
+
+    /// Read-only network/supply/vesting/halving/difficulty stats in one cheap call.
+    ///
+    /// The result is cached keyed by the tip hash and recomputed only when the tip
+    /// changes. At most ~103 blocks are read per recompute (genesis, the tip block,
+    /// up to 100 blocks for immature coinbase, and one older block for hashrate),
+    /// well within the 121-block budget.
+    pub fn get_supply_stats(&self) -> Result<SupplyStatsResponse, NodeError> {
+        let tip = self
+            .storage
+            .tip()?
+            .ok_or(NodeError::ChainNotInitialized)?;
+        let tip_hash = tip.hash;
+
+        // Return the cached value when the tip has not changed.
+        {
+            let cache = self
+                .supply_stats_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_hash, cached)) = cache.as_ref() {
+                if *cached_hash == tip_hash {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+
+        let total_minted_units = self.storage.total_minted_units()?;
+        let tip_block = self
+            .storage
+            .get_block_by_height(tip.height)?
+            .ok_or_else(|| NodeError::Storage(StorageError::BlockNotFound(tip_hash)))?;
+        let tip_timestamp = tip_block.header.timestamp;
+
+        // Block 0 (genesis): premine and founder vesting.
+        let genesis = self
+            .storage
+            .get_block_by_height(0)?
+            .ok_or_else(|| NodeError::Storage(StorageError::BlockNotFound(tip.hash)))?;
+        let genesis_tx = genesis
+            .transactions
+            .first()
+            .ok_or_else(|| NodeError::Storage(StorageError::EmptyBlock))?;
+        let premine_units: u64 = genesis_tx
+            .outputs
+            .iter()
+            .try_fold(0u64, |acc, o| acc.checked_add(o.value))
+            .ok_or(ConsensusError::Overflow)?;
+        let founder_locked_units: u64 = genesis_tx
+            .outputs
+            .iter()
+            .filter(|o| o.unlock_height > tip.height)
+            .try_fold(0u64, |acc, o| acc.checked_add(o.value))
+            .ok_or(ConsensusError::Overflow)?;
+
+        let mined_pow_units = total_minted_units.saturating_sub(premine_units);
+        let remaining_units = MAX_SUPPLY_UNITS.saturating_sub(total_minted_units);
+
+        // Immature coinbase: coinbase outputs of blocks in
+        // (tip.height - COINBASE_MATURITY, tip.height], excluding Block 0. A
+        // coinbase from block h is locked at tip T iff h > T - COINBASE_MATURITY,
+        // matching storage's stored unlock_height = max(declared, created_height + 100).
+        let immature_start = tip.height.saturating_sub(COINBASE_MATURITY).saturating_add(1);
+        let mut immature_coinbase_units: u64 = 0;
+        for h in immature_start..=tip.height {
+            if h == 0 {
+                continue;
+            }
+            let block = self
+                .storage
+                .get_block_by_height(h)?
+                .ok_or_else(|| NodeError::Storage(StorageError::BlockNotFound(tip_hash)))?;
+            if let Some(coinbase) = block.transactions.first() {
+                immature_coinbase_units = immature_coinbase_units
+                    .checked_add(
+                        coinbase
+                            .outputs
+                            .iter()
+                            .try_fold(0u64, |acc, o| acc.checked_add(o.value))
+                            .ok_or(ConsensusError::Overflow)?,
+                    )
+                    .ok_or(ConsensusError::Overflow)?;
+            }
+        }
+
+        let circulating_units = total_minted_units
+            .saturating_sub(founder_locked_units)
+            .saturating_sub(immature_coinbase_units);
+
+        // Halving schedule for the *next* block (tip.height + 1).
+        let current_subsidy_units = block_subsidy(tip.height + 1);
+        let halvings_done = (tip.height + 1) / HALVING_INTERVAL_BLOCKS;
+        let next_halving_height = (halvings_done + 1) * HALVING_INTERVAL_BLOCKS;
+        let blocks_to_next_halving = next_halving_height.saturating_sub(tip.height + 1);
+
+        // Next founder unlock within the 12-month vesting window.
+        let mut next_founder_unlock_height: Option<u64> = None;
+        let mut next_founder_unlock_units: u64 = 0;
+        for month in 1..=VESTING_MONTHS {
+            let unlock_h = month * BLOCKS_PER_MONTH;
+            if unlock_h > tip.height {
+                next_founder_unlock_height = Some(unlock_h);
+                next_founder_unlock_units =
+                    FOUNDER_MONTHLY_TRANCHE_UNITS * FOUNDER_WALLET_COUNT as u64;
+                break;
+            }
+        }
+
+        // Difficulty (POW_LIMIT / target) and hashrate (2^256 / (target + 1) / avg time).
+        let current_target = hex::encode(tip_block.header.target);
+        let difficulty = difficulty_from_target(&tip_block.header.target);
+
+        // Average block time over the last `n = min(120, tip.height)` blocks.
+        let stats_window_blocks = tip.height.min(120);
+        let (avg_block_time_secs, est_hashrate_hps) = if stats_window_blocks == 0 {
+            (None, None)
+        } else {
+            let older = tip.height - stats_window_blocks;
+            let older_block = self
+                .storage
+                .get_block_by_height(older)?
+                .ok_or_else(|| NodeError::Storage(StorageError::BlockNotFound(tip_hash)))?;
+            let elapsed = tip_timestamp.saturating_sub(older_block.header.timestamp) as f64;
+            let avg = elapsed / stats_window_blocks as f64;
+            let hashrate = if avg > 0.0 {
+                let mut target_plus_one = tip_block.header.target;
+                for b in target_plus_one.iter_mut().rev() {
+                    *b = b.wrapping_add(1);
+                    if *b != 0 {
+                        break;
+                    }
+                }
+                let expected_hashes = 2.0f64.powi(256) / target_to_f64(&target_plus_one);
+                Some(expected_hashes / avg)
+            } else {
+                None
+            };
+            (Some(avg), hashrate)
+        };
+
+        let response = SupplyStatsResponse {
+            network: self.network.as_str().to_string(),
+            tip_height: tip.height,
+            tip_hash: hex::encode(tip_hash),
+            tip_timestamp,
+            max_supply_units: MAX_SUPPLY_UNITS,
+            total_minted_units,
+            premine_units,
+            mined_pow_units,
+            remaining_units,
+            founder_locked_units,
+            immature_coinbase_units,
+            circulating_units,
+            current_subsidy_units,
+            halving_interval_blocks: HALVING_INTERVAL_BLOCKS,
+            halvings_done,
+            next_halving_height,
+            blocks_to_next_halving,
+            next_founder_unlock_height,
+            next_founder_unlock_units,
+            current_target,
+            difficulty,
+            avg_block_time_secs,
+            est_hashrate_hps,
+            stats_window_blocks,
+        };
+
+        // Cache by tip hash.
+        {
+            let mut cache = self
+                .supply_stats_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *cache = Some((tip_hash, response.clone()));
+        }
+        Ok(response)
     }
 
     pub fn get_block_by_height(&self, height: u64) -> Result<Option<BlockView>, NodeError> {
@@ -1406,7 +1651,12 @@ fn current_unix_timestamp() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{COIN_UNIT, GENESIS_CHAIN_ID, MAX_BLOCK_BYTES, MAX_BLOCK_TXS, OutPoint, Transaction, TxInput, TxOutput};
+    use crate::{
+        BLOCKS_PER_MONTH, COIN_UNIT, COINBASE_MATURITY, FOUNDER_MONTHLY_TRANCHE_UNITS,
+        FOUNDER_WALLET_COUNT, GENESIS_CHAIN_ID, HALVING_INTERVAL_BLOCKS, MAX_BLOCK_BYTES,
+        MAX_BLOCK_TXS, MAX_SUPPLY_UNITS, OutPoint, Transaction, TxInput, TxOutput,
+    };
+    use crate::block_subsidy;
     use fips204::traits::{Signer, SerDes};
     use std::env::temp_dir;
     use std::fs;
@@ -2290,5 +2540,327 @@ mod tests {
         let (addr, pk, _sk) = keypair;
         let outpoint = OutPoint { txid: [42u8; 32], vout: 0 };
         sign_spend_tx(chain_id, outpoint, pk, _sk, addr, 999)
+    }
+
+    // ----- get_supply_stats tests -----
+
+    #[test]
+    fn supply_stats_genesis_only_invariants() {
+        let db = TestDb::new("supply_genesis_only");
+        let node = ChainNode::open_with_limits(
+            &db.path,
+            NetworkMode::Devnet,
+            100,
+            usize::MAX,
+            crate::MAX_BLOCK_TXS,
+            crate::MAX_BLOCK_BYTES,
+        )
+        .expect("open succeeds");
+        node.bootstrap_genesis(None).expect("genesis bootstraps");
+
+        let stats = node.get_supply_stats().expect("get_supply_stats");
+
+        assert_eq!(stats.network, "devnet");
+        assert_eq!(stats.tip_height, 0);
+        assert_eq!(stats.max_supply_units, MAX_SUPPLY_UNITS);
+
+        let premine_units: u64 = 210_000 * COIN_UNIT * FOUNDER_WALLET_COUNT as u64;
+        assert_eq!(stats.total_minted_units, premine_units);
+        assert_eq!(stats.premine_units, premine_units);
+        assert_eq!(stats.mined_pow_units, 0);
+        assert_eq!(stats.remaining_units, MAX_SUPPLY_UNITS - premine_units);
+
+        // All 12 founder vesting tranches are locked at tip 0.
+        let founder_locked: u64 = 168_000 * COIN_UNIT * FOUNDER_WALLET_COUNT as u64;
+        assert_eq!(stats.founder_locked_units, founder_locked);
+
+        // Only the genesis-unlocked tranche circulates at tip 0.
+        let circulating: u64 = 42_000 * COIN_UNIT * FOUNDER_WALLET_COUNT as u64;
+        assert_eq!(stats.circulating_units, circulating);
+        assert_eq!(stats.immature_coinbase_units, 0);
+
+        assert_eq!(
+            stats.circulating_units
+                .checked_add(stats.founder_locked_units)
+                .and_then(|v| v.checked_add(stats.immature_coinbase_units)),
+            Some(stats.total_minted_units),
+            "circulating + founder_locked + immature == total_minted"
+        );
+        assert!(stats.total_minted_units <= stats.max_supply_units);
+
+        // Devnet genesis target == POW_LIMIT => difficulty 1.0.
+        assert_eq!(stats.difficulty, 1.0);
+        assert_eq!(stats.current_subsidy_units, block_subsidy(1));
+        assert_eq!(stats.halvings_done, 0);
+        assert_eq!(stats.blocks_to_next_halving, HALVING_INTERVAL_BLOCKS - 1);
+        assert_eq!(stats.next_founder_unlock_height, Some(BLOCKS_PER_MONTH));
+        assert_eq!(
+            stats.next_founder_unlock_units,
+            FOUNDER_MONTHLY_TRANCHE_UNITS * FOUNDER_WALLET_COUNT as u64
+        );
+
+        // Cache: same tip returns an identical object.
+        let stats2 = node.get_supply_stats().expect("cached get_supply_stats");
+        assert_eq!(stats, stats2);
+    }
+
+    #[test]
+    fn supply_stats_mined_pow_after_k_blocks() {
+        let db = TestDb::new("supply_mined_pow");
+        let node = ChainNode::open_with_limits(
+            &db.path,
+            NetworkMode::Devnet,
+            100,
+            usize::MAX,
+            crate::MAX_BLOCK_TXS,
+            crate::MAX_BLOCK_BYTES,
+        )
+        .expect("open succeeds");
+        node.bootstrap_genesis(None).expect("genesis bootstraps");
+
+        let founder_addr = &devnet_founder_addresses()[0];
+        let k: u64 = 5;
+        for _ in 0..k {
+            node.mine_next_block(founder_addr, &std::sync::atomic::AtomicBool::new(false))
+                .expect("block mined");
+        }
+
+        let stats = node.get_supply_stats().expect("get_supply_stats");
+        assert_eq!(stats.tip_height, k);
+
+        let expected_mined: u64 = (1..=k).map(block_subsidy).sum();
+        assert_eq!(stats.mined_pow_units, expected_mined);
+        assert_eq!(
+            stats.total_minted_units,
+            stats.premine_units + expected_mined
+        );
+        assert_eq!(
+            stats.circulating_units
+                .checked_add(stats.founder_locked_units)
+                .and_then(|v| v.checked_add(stats.immature_coinbase_units)),
+            Some(stats.total_minted_units),
+        );
+    }
+
+    #[test]
+    fn supply_stats_immature_coinbase_boundary() {
+        let db = TestDb::new("supply_immature_boundary");
+        let node = ChainNode::open_with_limits(
+            &db.path,
+            NetworkMode::Devnet,
+            100,
+            usize::MAX,
+            crate::MAX_BLOCK_TXS,
+            crate::MAX_BLOCK_BYTES,
+        )
+        .expect("open succeeds");
+        node.bootstrap_genesis(None).expect("genesis bootstraps");
+
+        let chain_id = node_chain_id(&node);
+        let keypairs = devnet_founder_keypairs();
+        let founder_addr = &devnet_founder_addresses()[0];
+        let (addr1, _pk1, _sk1) = &keypairs[1];
+
+        // Give block 1's coinbase a distinguishable value by including a 1-coin fee.
+        let outpoint = founder_genesis_outpoint(&node, 0);
+        let fee_tx = sign_spend_tx(
+            chain_id,
+            outpoint,
+            &keypairs[0].1,
+            &keypairs[0].2,
+            addr1,
+            42_000 * COIN_UNIT - COIN_UNIT,
+        );
+        node.submit_tx(fee_tx).expect("fee tx accepted");
+
+        // Block 1 (h = 1): coinbase = subsidy + COIN_UNIT.
+        node.mine_next_block(founder_addr, &std::sync::atomic::AtomicBool::new(false))
+            .expect("block 1 mined");
+        let subsidy = block_subsidy(1);
+        let h: u64 = 1;
+
+        // Mine up to tip = h + COINBASE_MATURITY - 1 = 100: block 1's coinbase is immature.
+        for _ in (h + 1)..=(h + COINBASE_MATURITY - 1) {
+            node.mine_next_block(founder_addr, &std::sync::atomic::AtomicBool::new(false))
+                .expect("block mined");
+        }
+        let stats_at_99 = node.get_supply_stats().expect("stats at tip = h+99");
+        // Blocks 1..=100 immature: block 1 pays subsidy + COIN_UNIT, the rest subsidy.
+        assert_eq!(
+            stats_at_99.immature_coinbase_units,
+            100 * subsidy + COIN_UNIT,
+            "at tip = h+99 block 1's coinbase counts as immature"
+        );
+
+        // Mine one more block to tip = h + COINBASE_MATURITY = 101: block 1 matures out.
+        node.mine_next_block(founder_addr, &std::sync::atomic::AtomicBool::new(false))
+            .expect("block 101 mined");
+        let stats_at_100 = node.get_supply_stats().expect("stats at tip = h+100");
+        // Blocks 2..=101 immature, all subsidy-only: block 1 excluded.
+        assert_eq!(
+            stats_at_100.immature_coinbase_units,
+            100 * subsidy,
+            "at tip = h+100 block 1's coinbase no longer counts as immature"
+        );
+    }
+
+    #[test]
+    fn supply_stats_founder_unlock_boundary() {
+        // Custom genesis with small founder vesting unlock heights so the
+        // unlock_height - 1 vs unlock_height boundary can be exercised without
+        // mining to the real 86,400-block month boundary.
+        let db = TestDb::new("supply_founders_unlock");
+        let storage =
+            ChainStorage::open(&db.path).expect("custom-genesis storage opens");
+        let timestamp = 1_700_000_000;
+        let addrs = devnet_founder_addresses();
+
+        // Founder 0: unlocked tranche at height 0 plus vested tranches unlocking at
+        // heights 2 and 4. Every other founder gets only the unlocked tranche.
+        let mut genesis_outputs: Vec<TxOutput> = Vec::new();
+        for (i, addr) in addrs.iter().enumerate() {
+            genesis_outputs.push(TxOutput {
+                value: 42_000 * COIN_UNIT,
+                address: addr.clone(),
+                unlock_height: 0,
+            });
+            if i == 0 {
+                genesis_outputs.push(TxOutput {
+                    value: 14_000 * COIN_UNIT,
+                    address: addr.clone(),
+                    unlock_height: 2,
+                });
+                genesis_outputs.push(TxOutput {
+                    value: 14_000 * COIN_UNIT,
+                    address: addr.clone(),
+                    unlock_height: 4,
+                });
+            }
+        }
+        let genesis_tx = Transaction {
+            version: 1,
+            chain_id: crate::GENESIS_CHAIN_ID,
+            inputs: vec![],
+            outputs: genesis_outputs,
+        };
+        let genesis_block = crate::Block::new(
+            1,
+            0,
+            [0u8; 32],
+            timestamp,
+            DEVNET_GENESIS_TARGET,
+            0,
+            vec![genesis_tx],
+        );
+        storage
+            .apply_block_at(&genesis_block, timestamp)
+            .expect("custom genesis applies");
+
+        let node = ChainNode::from_storage(storage, NetworkMode::Devnet);
+
+        // tip = 0: both vested tranches (2 and 4) are locked.
+        let stats0 = node.get_supply_stats().expect("stats at tip 0");
+        let both_locked: u64 = 2 * 14_000 * COIN_UNIT;
+        assert_eq!(stats0.founder_locked_units, both_locked);
+        assert_eq!(stats0.next_founder_unlock_height, Some(BLOCKS_PER_MONTH));
+
+        let founder_addr = &devnet_founder_addresses()[0];
+
+        // tip = 1 (= unlock_height - 1 for height 2): tranche at 2 still locked.
+        node.mine_next_block(founder_addr, &std::sync::atomic::AtomicBool::new(false))
+            .expect("block 1 mined");
+        assert_eq!(node.storage().tip_height().expect("tip readable"), Some(1));
+        let stats1 = node.get_supply_stats().expect("stats at tip 1");
+        assert_eq!(
+            stats1.founder_locked_units, both_locked,
+            "at unlock_height - 1 the tranche is still locked"
+        );
+
+        // tip = 2 (= unlock_height): tranche at 2 unlocks, only tranche at 4 locked.
+        node.mine_next_block(founder_addr, &std::sync::atomic::AtomicBool::new(false))
+            .expect("block 2 mined");
+        assert_eq!(node.storage().tip_height().expect("tip readable"), Some(2));
+        let stats2 = node.get_supply_stats().expect("stats at tip 2");
+        let only_tranche_4: u64 = 14_000 * COIN_UNIT;
+        assert_eq!(
+            stats2.founder_locked_units, only_tranche_4,
+            "at unlock_height the tranche unlocks"
+        );
+    }
+
+    #[test]
+    fn supply_stats_cache_refreshes_after_new_block() {
+        let db = TestDb::new("supply_cache");
+        let node = ChainNode::open_with_limits(
+            &db.path,
+            NetworkMode::Devnet,
+            100,
+            usize::MAX,
+            crate::MAX_BLOCK_TXS,
+            crate::MAX_BLOCK_BYTES,
+        )
+        .expect("open succeeds");
+        node.bootstrap_genesis(None).expect("genesis bootstraps");
+
+        let before = node.get_supply_stats().expect("initial stats");
+        let before_tip_hash = before.tip_hash.clone();
+        // Same tip -> cached, identical object.
+        assert_eq!(node.get_supply_stats().expect("cached"), before);
+
+        // New block -> new tip hash -> refreshed stats.
+        let founder_addr = &devnet_founder_addresses()[0];
+        node.mine_next_block(founder_addr, &std::sync::atomic::AtomicBool::new(false))
+            .expect("block mined");
+        let after = node.get_supply_stats().expect("refreshed stats");
+        assert_ne!(after.tip_hash, before_tip_hash);
+        assert_eq!(after.tip_height, before.tip_height + 1);
+        assert_eq!(
+            after.total_minted_units,
+            before.total_minted_units + block_subsidy(1)
+        );
+    }
+
+    #[test]
+    fn supply_stats_rpc_returns_fields() {
+        let db = TestDb::new("supply_rpc");
+        let node = ChainNode::open_with_limits(
+            &db.path,
+            NetworkMode::Devnet,
+            100,
+            usize::MAX,
+            crate::MAX_BLOCK_TXS,
+            crate::MAX_BLOCK_BYTES,
+        )
+        .expect("open succeeds");
+        node.bootstrap_genesis(None).expect("genesis bootstraps");
+
+        // No params (null) accepted.
+        let req = crate::rpc::JsonRpcRequest {
+            jsonrpc: None,
+            id: serde_json::Value::Null,
+            method: "get_supply_stats".to_string(),
+            params: serde_json::Value::Null,
+        };
+        let resp = crate::rpc::dispatch_rpc(req, &node);
+        assert!(resp.error.is_none(), "unexpected RPC error: {:?}", resp.error);
+        let result = resp.result.expect("result present");
+        assert!(result.is_object());
+        assert_eq!(result["network"].as_str(), Some("devnet"));
+        assert_eq!(result["tip_height"].as_u64(), Some(0));
+        assert_eq!(result["difficulty"].as_f64(), Some(1.0));
+        assert_eq!(
+            result["current_subsidy_units"].as_u64(),
+            Some(block_subsidy(1))
+        );
+
+        // Empty object params accepted.
+        let req2 = crate::rpc::JsonRpcRequest {
+            jsonrpc: None,
+            id: serde_json::Value::Null,
+            method: "get_supply_stats".to_string(),
+            params: serde_json::json!({}),
+        };
+        let resp2 = crate::rpc::dispatch_rpc(req2, &node);
+        assert!(resp2.error.is_none());
     }
 }

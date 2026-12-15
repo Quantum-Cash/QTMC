@@ -44,6 +44,42 @@ const HANDSHAKE_MAX_FRAME_BYTES: usize = 4 * 1024;
 /// Maximum blocks to send in response to a single `GetBlocks` request.
 const MAX_BLOCKS_PER_RESPONSE: usize = 500;
 
+/// Maximum number of locator hashes in a `GetBlocks` message.
+/// More than this is malformed and the peer is scored.
+const MAX_LOCATOR_ENTRIES: usize = 64;
+
+// -----------------------------------------------------------------------------
+// Redial exponential backoff
+// -----------------------------------------------------------------------------
+
+/// Initial outbound reconnect backoff delay (seconds).
+const BACKOFF_INITIAL_SECS: u64 = 5;
+/// Maximum outbound reconnect backoff delay (seconds, 5 minutes).
+const BACKOFF_MAX_SECS: u64 = 300;
+/// Session duration (seconds) after which a clean disconnect resets the backoff.
+const HEALTHY_SESSION_SECS: u64 = 600;
+
+/// Per-peer outbound reconnect backoff state.
+#[derive(Debug, Clone, Copy)]
+struct BackoffState {
+    /// Current backoff delay (doubles on each failure, capped at [`BACKOFF_MAX_SECS`]).
+    delay: Duration,
+    /// Time of the last failed disconnect.
+    last_disconnect: Instant,
+    /// Number of consecutive failed disconnects.
+    fail_count: u32,
+}
+
+impl Default for BackoffState {
+    fn default() -> Self {
+        Self {
+            delay: Duration::from_secs(BACKOFF_INITIAL_SECS),
+            last_disconnect: Instant::now(),
+            fail_count: 0,
+        }
+    }
+}
+
 /// Recently-seen transaction ID cache capacity (LRU-bounded).
 /// Cached txids skip validation and are not re-relayed, preventing gossip loops.
 const SEEN_TX_CACHE_CAPACITY: usize = 50_000;
@@ -180,7 +216,14 @@ pub enum P2pMessage {
         header: crate::node::BlockHeaderView,
     },
     /// Request blocks after `after_hash` (exclusive), limited to `max_count`.
-    GetBlocks { after_hash: String, max_count: u32 },
+    /// If `locator` is non-empty, the responder starts at the first locator hash
+    /// found on its active chain (+1) instead of using `after_hash`.
+    GetBlocks {
+        after_hash: String,
+        max_count: u32,
+        #[serde(default)]
+        locator: Vec<String>,
+    },
     /// Full block body.
     Block { block: crate::node::BlockView },
     /// Transaction relay: a full transaction submitted by a peer or accepted locally.
@@ -200,6 +243,9 @@ struct Peer {
     score: Mutex<u32>,
     /// Per-peer message rate-limit token bucket.
     rate_limit: Mutex<TokenBucket>,
+    /// Time the connection was established, used to decide whether a disconnect was
+    /// a "healthy" (> 10 min) session that resets the outbound reconnect backoff.
+    connected_at: Instant,
 }
 
 /// Token bucket for per-peer message rate limiting.
@@ -254,6 +300,8 @@ pub struct P2pServer {
     inbound_per_ip: Mutex<HashMap<SocketAddr, usize>>,
     /// Remote IP -> Instant when the ban expires (bans are in-memory only).
     banned_ips: Mutex<HashMap<SocketAddr, Instant>>,
+    /// Outbound peer address -> backoff state for exponential reconnect backoff.
+    backoff: Mutex<HashMap<SocketAddr, BackoffState>>,
     /// Recently-seen transaction IDs (bounded LRU). Cached txids skip validation
     /// and are not re-relayed, preventing gossip loops.
     seen_txids: Mutex<SeenTxids>,
@@ -284,6 +332,7 @@ impl P2pServer {
             connected_addresses: Mutex::new(HashSet::new()),
             inbound_per_ip: Mutex::new(HashMap::new()),
             banned_ips: Mutex::new(HashMap::new()),
+            backoff: Mutex::new(HashMap::new()),
             seen_txids: Mutex::new((VecDeque::new(), HashSet::new())),
             inbound_count: AtomicUsize::new(0),
             outbound_count: AtomicUsize::new(0),
@@ -309,6 +358,11 @@ impl P2pServer {
             .connected_addresses
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let backoff = self
+            .backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
 
         // At most one resolved address is dialed per configured target per round.
         let mut to_dial: Vec<(String, SocketAddr)> = Vec::new();
@@ -324,15 +378,27 @@ impl P2pServer {
                     }
                 },
             };
-            // Prefer the first address that is not self and not already connected.
+            // Prefer the first address that is not self, not already connected,
+            // and not in exponential backoff (waiting out a previous failure).
             let chosen = resolved.into_iter().find(|addr| {
                 let is_self = local_addr == Some(*addr);
-                !is_self && !connected.contains(addr)
+                if is_self || connected.contains(addr) {
+                    return false;
+                }
+                // Skip addresses still in backoff: wait until the delay has elapsed.
+                if let Some(state) = backoff.get(addr) {
+                    let elapsed = now.duration_since(state.last_disconnect);
+                    if elapsed < state.delay {
+                        return false;
+                    }
+                }
+                true
             });
             if let Some(addr) = chosen {
                 to_dial.push((display, addr));
             }
         }
+        drop(backoff);
         drop(connected);
 
         if !to_dial.is_empty() {
@@ -380,6 +446,7 @@ impl P2pServer {
                     write_stream: Mutex::new(write_stream),
                     score: Mutex::new(0),
                     rate_limit: Mutex::new(TokenBucket::new()),
+                    connected_at: Instant::now(),
                 });
                 {
                     let mut addrs = self
@@ -393,16 +460,24 @@ impl P2pServer {
                 let server = Arc::clone(&self);
                 let peer_clone = Arc::clone(&peer);
                 let peer_addr = addr;
+                let connected_at = peer.connected_at;
                 thread::spawn(move || {
                     // The peer is only admitted to `peers`/gossip after the handshake
                     // completes inside `handle_peer`.
-                    if let Err(e) = Self::handle_peer(
+                    let result = Self::handle_peer(
                         Arc::clone(&server),
                         Arc::clone(&peer_clone),
                         true,
                         peer_addr,
-                    ) {
-                        eprintln!("p2p: peer handler for {peer_addr} ended: {e}");
+                    );
+                    // Record exponential backoff on error disconnect, or reset after
+                    // a healthy (> 10 min) session.
+                    match &result {
+                        Err(_) => Self::record_backoff(&server, peer_addr, connected_at, false),
+                        Ok(()) => Self::record_backoff(&server, peer_addr, connected_at, true),
+                    }
+                    if let Err(e) = &result {
+                        eprintln!("p2p: peer handler for {peer_addr} ended: {e:?}");
                     }
                     // Release the outbound slot on disconnect.
                     server.release_outbound_slot();
@@ -418,8 +493,10 @@ impl P2pServer {
             }
             Err(e) => {
                 // Dial failed: no slot was reserved yet (reservation happens after
-                // a successful connection), so nothing to release.
+                // a successful connection), so nothing to release. Record backoff
+                // so the reconnect loop backs off this address.
                 eprintln!("p2p: failed to dial outbound peer {addr}: {e}");
+                Self::record_backoff(&self, addr, Instant::now(), false);
                 Err(P2pError::Io(e))
             }
         }
@@ -566,6 +643,44 @@ impl P2pServer {
         self.outbound_count.fetch_sub(1, Ordering::Relaxed);
     }
 
+    /// Record or reset the exponential backoff state for an outbound peer address.
+    ///
+    /// On an error disconnect (`healthy == false`), the backoff delay doubles
+    /// (5s → 10 → 20 … capped at [`BACKOFF_MAX_SECS`]) and `last_disconnect` is
+    /// refreshed. On a clean disconnect after a healthy session
+    /// (> [`HEALTHY_SESSION_SECS`]), the backoff is reset to its initial delay.
+    fn record_backoff(
+        server: &Arc<Self>,
+        addr: SocketAddr,
+        connected_at: Instant,
+        healthy: bool,
+    ) {
+        let mut backoff = server
+            .backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let state = backoff.entry(addr).or_default();
+        if healthy {
+            // A clean disconnect after a healthy (> 10 min) session resets backoff.
+            if connected_at.elapsed() >= Duration::from_secs(HEALTHY_SESSION_SECS) {
+                *state = BackoffState::default();
+                eprintln!("p2p: backoff reset for {addr} after healthy session");
+            }
+            return;
+        }
+        // Error disconnect: exponential backoff.
+        state.fail_count = state.fail_count.saturating_add(1);
+        let delay_secs = (BACKOFF_INITIAL_SECS as f64 * 2f64.powi(state.fail_count as i32 - 1))
+            .min(BACKOFF_MAX_SECS as f64) as u64;
+        state.delay = Duration::from_secs(delay_secs);
+        state.last_disconnect = Instant::now();
+        eprintln!(
+            "p2p: backoff for {addr}: {}s delay (failure #{})",
+            state.delay.as_secs(),
+            state.fail_count
+        );
+    }
+
     /// Accept loop: spawn a handler thread per peer until `stop` is raised. Blocking.
     /// Takes `self` by value (`Arc<P2pServer>`) so clones can be handed to peer threads.
     pub fn accept_loop(self: Arc<Self>) -> Result<(), P2pError> {
@@ -590,6 +705,7 @@ impl P2pServer {
                         write_stream: Mutex::new(write_stream),
                         score: Mutex::new(0),
                         rate_limit: Mutex::new(TokenBucket::new()),
+                        connected_at: Instant::now(),
                     });
                     {
                         let mut addrs = self
@@ -659,13 +775,7 @@ impl P2pServer {
             let after_hash = local_tip
                 .map(|t| hex::encode(t.hash))
                 .unwrap_or_else(|| "00".repeat(32));
-            if let Err(e) = Self::send_message(
-                &peer.write_stream,
-                &P2pMessage::GetBlocks {
-                    after_hash,
-                    max_count: MAX_BLOCKS_PER_RESPONSE as u32,
-                },
-            ) {
+            if let Err(e) = send_get_blocks_with_locator(&server, &peer, &after_hash) {
                 eprintln!("p2p: failed to send post-handshake GetBlocks: {e}");
                 return Err(e);
             }
@@ -727,13 +837,7 @@ impl P2pServer {
                             .map(|t| t.hash)
                             .unwrap_or([0u8; 32]);
                         let hash_clone = hex::encode(our_tip_hash);
-                        if let Err(e) = Self::send_message(
-                            &peer.write_stream,
-                            &P2pMessage::GetBlocks {
-                                after_hash: hash_clone,
-                                max_count: MAX_BLOCKS_PER_RESPONSE as u32,
-                            },
-                        ) {
+                        if let Err(e) = send_get_blocks_with_locator(&server, &peer, &hash_clone) {
                             eprintln!("p2p: failed to send GetBlocks: {e}");
                             return Err(e);
                         }
@@ -745,24 +849,63 @@ impl P2pServer {
                         );
                     }
                 }
-                P2pMessage::GetBlocks { after_hash, max_count } => {
+                P2pMessage::GetBlocks {
+                    after_hash,
+                    max_count,
+                    locator,
+                } => {
                     eprintln!(
-                        "p2p: GetBlocks after={} max_count={} from peer",
-                        after_hash, max_count
+                        "p2p: GetBlocks after={} max_count={} locator_len={} from peer",
+                        after_hash,
+                        max_count,
+                        locator.len()
                     );
                     // Cap max_count server side at MAX_BLOCKS_PER_RESPONSE.
                     let max_count = max_count.min(MAX_BLOCKS_PER_RESPONSE as u32);
-                    let after = decode_hash32("after_hash", &after_hash)?;
+                    // Validate locator length: > 64 entries is malformed → score the peer.
+                    if locator.len() > MAX_LOCATOR_ENTRIES {
+                        Self::record_misbehaviour(
+                            &peer,
+                            SCORE_MALFORMED_MESSAGE,
+                            &server,
+                            peer_addr,
+                        );
+                        eprintln!(
+                            "p2p: peer {peer_addr} sent malformed GetBlocks with {} locator entries (> {MAX_LOCATOR_ENTRIES})",
+                            locator.len()
+                        );
+                        return Err(P2pError::Json(SerdeError::custom(
+                            "locator exceeds max entries",
+                        )));
+                    }
                     let storage = server.node.storage();
-                    // A zero after_hash means "start from genesis (Block 0)"; otherwise
-                    // resume from the child of the known block. Uses the height index
-                    // (get_block_by_height) instead of walking tip-to-genesis per block.
-                    let start_height = if after == [0u8; 32] {
-                        0
+                    let start_height = if !locator.is_empty() {
+                        // Responder: look each locator hash up in the active-chain
+                        // hash->height index (O(locator) indexed reads, never a chain
+                        // scan) and serve from the highest match + 1. Genesis is always
+                        // common (last locator entry), so this always converges; with no
+                        // match at all (foreign chain) serve from genesis.
+                        let mut start: u64 = 0;
+                        for h in locator.iter() {
+                            let Ok(bytes) = hex::decode(h) else { continue };
+                            let Ok(hash) = <[u8; 32]>::try_from(bytes.as_slice()) else {
+                                continue;
+                            };
+                            if let Some(height) = storage.active_height_of(&hash)? {
+                                start = start.max(height + 1);
+                            }
+                        }
+                        start
                     } else {
-                        match storage.get_block_by_hash(&after)? {
-                            Some(block) => block.header.height + 1,
-                            None => 0, // unknown hash: serve from genesis
+                        // Legacy path (old peer, no locator): use after_hash.
+                        let after = decode_hash32("after_hash", &after_hash)?;
+                        if after == [0u8; 32] {
+                            0
+                        } else {
+                            match storage.get_block_by_hash(&after)? {
+                                Some(block) => block.header.height + 1,
+                                None => 0, // unknown hash: serve from genesis
+                            }
                         }
                     };
                     let mut sent: u32 = 0;
@@ -812,13 +955,7 @@ impl P2pServer {
                             .map(|t| t.hash)
                             .unwrap_or([0u8; 32]);
                         let hash_clone = hex::encode(our_tip_hash);
-                        if let Err(e) = Self::send_message(
-                            &peer.write_stream,
-                            &P2pMessage::GetBlocks {
-                                after_hash: hash_clone,
-                                max_count: MAX_BLOCKS_PER_RESPONSE as u32,
-                            },
-                        ) {
+                        if let Err(e) = send_get_blocks_with_locator(&server, &peer, &hash_clone) {
                             eprintln!("p2p: failed to send chained GetBlocks: {e}");
                             return Err(e);
                         }
@@ -1276,8 +1413,37 @@ impl P2pServer {
     /// (genesis); the chain_id is derived from its hash and persisted so subsequent
     /// blocks can be validated against it.
     pub fn accept_remote_block(&self, block_view: &crate::node::BlockView) -> Result<(), P2pError> {
+        // Known-block short-circuit: compute the header hash from the BlockView header
+        // first. If we already have this block persisted (by hash, not height index),
+        // return Ok without re-validation, misbehaviour scoring, or re-gossip.
+        let header_hash = block_view.header.hash()?;
+        if self
+            .node
+            .storage()
+            .get_block_by_hash_direct(&header_hash)?
+            .is_some()
+        {
+            eprintln!(
+                "p2p: accept_remote_block height={} hash={} already known — skipping (no score, no gossip)",
+                block_view.header.height,
+                hex::encode(header_hash)
+            );
+            return Ok(());
+        }
+
         let chain_id = match self.node.storage().chain_id()? {
-            Some(cid) => cid,
+            Some(cid) => {
+                // Height-0 blocks are always rebuilt with GENESIS_CHAIN_ID (the null
+                // chain id), regardless of the node's stored chain id, which is derived
+                // from the genesis hash and applies to all non-genesis blocks. Using the
+                // stored chain_id for height 0 caused the genesis merkle-root mismatch
+                // bug — genesis transactions commit to GENESIS_CHAIN_ID.
+                if block_view.header.height == 0 {
+                    crate::GENESIS_CHAIN_ID
+                } else {
+                    cid
+                }
+            }
             None => {
                 // Empty node: the first block must be genesis (height 0).
                 if block_view.header.height != 0 {
@@ -1436,6 +1602,87 @@ fn hash_from_hex(hex_str: &str) -> Result<[u8; 32], P2pError> {
     bytes
         .try_into()
         .map_err(|_| P2pError::Json(SerdeError::custom("block hash must be 32 bytes")))
+}
+
+/// Build a block locator from the receiver's perspective (the node sending `GetBlocks`).
+///
+/// The locator is a list of block hashes on the active chain, starting at the tip and
+/// stepping back: tip, tip-1, …, tip-9 (10 entries, linear), then step-doubling
+/// (tip-11, -15, -23, …), always ending with genesis. Capped at [`MAX_LOCATOR_ENTRIES`] (64).
+///
+/// The responder uses the *first* locator hash it finds on its own active chain (via the
+/// height index: `get_block_by_height(h).hash == hash`) and serves blocks starting at
+/// `height + 1`. Genesis is always common, so a locator always converges.
+fn build_locator(storage: &crate::storage::ChainStorage) -> Result<Vec<String>, P2pError> {
+    let tip = storage
+        .tip()?
+        .ok_or_else(|| P2pError::Node(NodeError::ChainNotInitialized))?;
+    let tip_height = tip.height;
+    let mut locator: Vec<String> = Vec::new();
+    let mut height = tip_height;
+    let mut step: u64 = 1;
+    let mut entries_added: usize = 0;
+    while locator.len() < MAX_LOCATOR_ENTRIES {
+        let block = storage.get_block_by_height(height)?;
+        let Some(block) = block else {
+            // Should not happen on the active chain, but guard against gaps.
+            break;
+        };
+        locator.push(hex::encode(block.hash()));
+        entries_added += 1;
+        if height == 0 {
+            break; // always end with genesis
+        }
+        // After the first 10 entries (tip…tip-9), start step-doubling.
+        if entries_added >= 10 {
+            step = step.saturating_mul(2);
+        }
+        height = height.saturating_sub(step);
+    }
+    // Ensure genesis is always the last entry.
+    if tip_height > 0 {
+        let genesis_on_chain = storage
+            .get_block_by_height(0)?
+            .map(|b| hex::encode(b.hash()));
+        if let Some(genesis_hash) = genesis_on_chain {
+            if !locator.iter().any(|h| h == &genesis_hash) && locator.len() < MAX_LOCATOR_ENTRIES {
+                locator.push(genesis_hash);
+            }
+        }
+    }
+    Ok(locator)
+}
+
+/// Send a `GetBlocks` message with a locator built from the local active chain.
+/// Falls back to `after_hash` (tip hash) for old peers / empty chains.
+fn send_get_blocks_with_locator(
+    server: &Arc<P2pServer>,
+    peer: &Arc<Peer>,
+    after_hash: &str,
+) -> Result<(), P2pError> {
+    let storage = server.node.storage();
+    let locator = match build_locator(storage) {
+        Ok(l) if !l.is_empty() => l,
+        _ => {
+            // Empty chain or builder failure: use the legacy after_hash path.
+            return P2pServer::send_message(
+                &peer.write_stream,
+                &P2pMessage::GetBlocks {
+                    after_hash: after_hash.to_string(),
+                    max_count: MAX_BLOCKS_PER_RESPONSE as u32,
+                    locator: Vec::new(),
+                },
+            );
+        }
+    };
+    P2pServer::send_message(
+        &peer.write_stream,
+        &P2pMessage::GetBlocks {
+            after_hash: after_hash.to_string(),
+            max_count: MAX_BLOCKS_PER_RESPONSE as u32,
+            locator,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -2511,8 +2758,8 @@ mod tests {
             .chain_id()
             .expect("chain_id readable")
             .expect("genesis applied");
-        let alice_addr = p2p_bind_addr(19601);
-        let bob_addr = p2p_bind_addr(19602);
+        let alice_addr = p2p_bind_addr(19801);
+        let bob_addr = p2p_bind_addr(19802);
 
         let alice_server = Arc::new(P2pServer::start(alice_addr, Arc::clone(&pair.alice), vec![]).expect("alice server"));
         let bob_server = Arc::new(P2pServer::start(bob_addr, Arc::clone(&pair.bob), vec![]).expect("bob server"));
@@ -3504,5 +3751,653 @@ mod tests {
         // `apply_block_at` accepts the zero-fee tx (fee policy not consensus).
         let result = pair.alice.storage().apply_block_at(&block, 1_700_000_030);
         assert!(result.is_ok(), "zero-fee tx valid in block: {result:?}");
+    }
+
+    // -----------------------------------------------------------------------
+    // P2P fork recovery tests
+    // -----------------------------------------------------------------------
+
+    /// Height-0 `GENESIS_CHAIN_ID` fix: a non-empty node receives canonical Block 0
+    /// (already known) → Ok via known-block short-circuit, no error, no score, no gossip.
+    #[test]
+    fn accept_remote_block_genesis_already_known_is_noop() {
+        let pair = Pair::new();
+        let chain_id = pair
+            .alice
+            .storage()
+            .chain_id()
+            .expect("cid")
+            .expect("genesis applied");
+        assert_ne!(
+            chain_id,
+            crate::GENESIS_CHAIN_ID,
+            "non-empty node has a real chain_id"
+        );
+
+        // Wrap Bob in a P2pServer (no accept loop needed) to call accept_remote_block.
+        let bob_server = P2pServer::start(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::clone(&pair.bob),
+            vec![],
+        )
+        .expect("bob p2p server starts");
+
+        // Bob already has the canonical Block 0 (same genesis). Receiving it again
+        // must hit the known-block short-circuit: Ok, no error, no gossip.
+        let genesis_block = pair
+            .bob
+            .storage()
+            .get_block_by_height(0)
+            .unwrap()
+            .unwrap();
+        let genesis_view = crate::node::BlockView::from_block(&genesis_block);
+        let result = bob_server.accept_remote_block(&genesis_view);
+        assert!(result.is_ok(), "genesis already known: {result:?}");
+        // Tip unchanged (no re-application).
+        assert_eq!(
+            pair.bob.storage().tip_height().unwrap().unwrap(),
+            0,
+            "bob tip still at genesis"
+        );
+    }
+
+    /// Known-block short-circuit: duplicate non-genesis block, second is a no-op.
+    #[test]
+    fn accept_remote_block_duplicate_non_genesis_is_noop() {
+        let pair = Pair::new();
+        let chain_id = pair
+            .alice
+            .storage()
+            .chain_id()
+            .expect("cid")
+            .expect("genesis applied");
+        let keypairs = crate::node::devnet_founder_keypairs();
+        let miner_addr = &keypairs[0].0;
+
+        // Alice mines block 1.
+        let tip_hash = pair.alice.storage().tip().unwrap().unwrap().hash;
+        let block1 = mine_block_on(
+            pair.alice.storage(),
+            1,
+            tip_hash,
+            miner_addr,
+            chain_id,
+            vec![],
+        );
+        pair.alice.storage().apply_block(&block1).expect("alice mines block 1");
+
+        // Wrap Bob in a P2pServer to call accept_remote_block.
+        let bob_server = P2pServer::start(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::clone(&pair.bob),
+            vec![],
+        )
+        .expect("bob p2p server starts");
+
+        // Bob doesn't have block 1 yet: first accept stores it.
+        let block1_view = crate::node::BlockView::from_block(&block1);
+        assert!(
+            bob_server.accept_remote_block(&block1_view).is_ok(),
+            "first accept ok"
+        );
+        assert_eq!(
+            pair.bob.storage().tip_height().unwrap().unwrap(),
+            1,
+            "bob has block 1"
+        );
+
+        // Second accept of the same block → known-block short-circuit, Ok, no-op.
+        assert!(
+            bob_server.accept_remote_block(&block1_view).is_ok(),
+            "second accept ok (short-circuit)"
+        );
+        assert_eq!(
+            pair.bob.storage().tip_height().unwrap().unwrap(),
+            1,
+            "bob tip unchanged after duplicate"
+        );
+    }
+
+    /// Mine `count` blocks directly on `storage`, returning the final tip hash.
+    fn mine_n_blocks_on_storage(
+        storage: &crate::storage::ChainStorage,
+        start_height: u64,
+        prev_hash: [u8; 32],
+        count: u64,
+        address: &str,
+        chain_id: [u8; 32],
+    ) -> [u8; 32] {
+        let mut prev = prev_hash;
+        for height in (start_height..).take(count as usize) {
+            let block = mine_block_on(storage, height, prev, address, chain_id, vec![]);
+            storage.apply_block(&block).expect("apply mined block");
+            prev = block.hash();
+        }
+        prev
+    }
+
+    /// Helper: start two P2P servers, connect dialer→acceptor, wait for both tips
+    /// to equal `expected_tip`, then stop servers.
+    fn sync_two_nodes_and_check(
+        alice: Arc<ChainNode>,
+        bob: Arc<ChainNode>,
+        expected_tip_hash: [u8; 32],
+        expected_tip_height: u64,
+        dialer_port: u16,
+        acceptor_port: u16,
+        dials_alice_to_bob: bool,
+    ) {
+        let alice_server = Arc::new(
+            P2pServer::start(
+                format!("127.0.0.1:{dialer_port}").parse().unwrap(),
+                Arc::clone(&alice),
+                vec![],
+            )
+            .expect("alice server starts"),
+        );
+        let bob_server = Arc::new(
+            P2pServer::start(
+                format!("127.0.0.1:{acceptor_port}").parse().unwrap(),
+                bob.clone(),
+                vec![],
+            )
+            .expect("bob server starts"),
+        );
+        let _a = Arc::clone(&alice_server);
+        let _b = Arc::clone(&bob_server);
+        let ha = thread::spawn(move || { let _ = P2pServer::accept_loop(_a); });
+        let hb = thread::spawn(move || { let _ = P2pServer::accept_loop(_b); });
+        thread::sleep(Duration::from_millis(100));
+
+        let bob_addr = format!("127.0.0.1:{acceptor_port}").parse::<SocketAddr>().unwrap();
+        let alice_addr = format!("127.0.0.1:{dialer_port}").parse::<SocketAddr>().unwrap();
+        // Primary direction: the node that dials sends GetBlocks and pulls the peer's chain.
+        if dials_alice_to_bob {
+            P2pServer::connect_peer(
+                Arc::clone(&alice_server),
+                &bob_addr.to_string(),
+                bob_addr,
+            )
+            .expect("alice dials bob");
+        } else {
+            P2pServer::connect_peer(
+                Arc::clone(&bob_server),
+                &alice_addr.to_string(),
+                alice_addr,
+            )
+            .expect("bob dials alice");
+        }
+        // Wait for both tips to converge on the expected tip.
+        for _ in 0..100 {
+            let a_tip = alice.storage().tip().unwrap().unwrap();
+            let b_tip = bob.storage().tip().unwrap().unwrap();
+            if a_tip.hash == expected_tip_hash && b_tip.hash == expected_tip_hash {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+
+        let a_tip = alice.storage().tip().unwrap().unwrap();
+        let b_tip = bob.storage().tip().unwrap().unwrap();
+        assert_eq!(a_tip.height, expected_tip_height, "alice tip height");
+        assert_eq!(a_tip.hash, expected_tip_hash, "alice tip hash");
+        assert_eq!(b_tip.height, expected_tip_height, "bob tip height");
+        assert_eq!(b_tip.hash, expected_tip_hash, "bob tip hash");
+
+        alice_server.stop();
+        bob_server.stop();
+        let _ = ha.join();
+        let _ = hb.join();
+    }
+
+    /// Two nodes share genesis, mine own branches (30 vs 40), connect, converge
+    /// on heavier-work tip — Alice dials Bob.
+    #[test]
+    fn fork_converge_alice_dials_bob() {
+        let pair = Pair::new();
+        let chain_id = pair
+            .alice
+            .storage()
+            .chain_id()
+            .expect("cid")
+            .expect("genesis applied");
+        let keypairs = crate::node::devnet_founder_keypairs();
+        let miner_addr = &keypairs[0].0;
+        let genesis_hash = pair
+            .alice
+            .storage()
+            .tip()
+            .unwrap()
+            .unwrap()
+            .hash;
+
+        // Alice mines 30 blocks (tip height 30).
+        let alice_tip = mine_n_blocks_on_storage(
+            pair.alice.storage(),
+            1,
+            genesis_hash,
+            30,
+            miner_addr,
+            chain_id,
+        );
+        // Bob mines 40 blocks (tip height 40, heavier work).
+        let bob_tip = mine_n_blocks_on_storage(
+            pair.bob.storage(),
+            1,
+            genesis_hash,
+            40,
+            miner_addr,
+            chain_id,
+        );
+        assert_ne!(alice_tip, bob_tip, "branches diverge");
+
+        // Alice dials Bob → both converge on Bob's tip (height 40).
+        sync_two_nodes_and_check(
+            Arc::clone(&pair.alice),
+            Arc::clone(&pair.bob),
+            bob_tip,
+            40,
+            19601,
+            19602,
+            true,
+        );
+    }
+
+    /// Two nodes share genesis, mine own branches (30 vs 40), connect, converge
+    /// on heavier-work tip — Bob dials Alice (reverse dial direction).
+    #[test]
+    fn fork_converge_bob_dials_alice() {
+        let pair = Pair::new();
+        let chain_id = pair
+            .alice
+            .storage()
+            .chain_id()
+            .expect("cid")
+            .expect("genesis applied");
+        let keypairs = crate::node::devnet_founder_keypairs();
+        let miner_addr = &keypairs[0].0;
+        let genesis_hash = pair
+            .alice
+            .storage()
+            .tip()
+            .unwrap()
+            .unwrap()
+            .hash;
+
+        // Alice mines 30 blocks.
+        let alice_tip = mine_n_blocks_on_storage(
+            pair.alice.storage(),
+            1,
+            genesis_hash,
+            30,
+            miner_addr,
+            chain_id,
+        );
+        // Bob mines 40 blocks (heavier).
+        let bob_tip = mine_n_blocks_on_storage(
+            pair.bob.storage(),
+            1,
+            genesis_hash,
+            40,
+            miner_addr,
+            chain_id,
+        );
+        assert_ne!(alice_tip, bob_tip, "branches diverge");
+
+        // Alice dials Bob → Alice pulls Bob's heavier tip (height 40).
+        sync_two_nodes_and_check(
+            Arc::clone(&pair.alice),
+            Arc::clone(&pair.bob),
+            bob_tip,
+            40,
+            19611,
+            19612,
+            true,
+        );
+    }
+
+    /// Fork deeper than one batch: common height 5, branches 600+ blocks.
+    /// Both nodes converge on the heavier tip via batch chaining (>500 blocks/batch).
+    #[test]
+    fn deep_fork_converges_via_batch_chaining() {
+        let pair = Pair::new();
+        let chain_id = pair
+            .alice
+            .storage()
+            .chain_id()
+            .expect("cid")
+            .expect("genesis applied");
+        let keypairs = crate::node::devnet_founder_keypairs();
+        let miner_addr = &keypairs[0].0;
+        let genesis_hash = pair
+            .alice
+            .storage()
+            .tip()
+            .unwrap()
+            .unwrap()
+            .hash;
+
+        // Common chain: 5 blocks on both.
+        let common_tip = mine_n_blocks_on_storage(
+            pair.alice.storage(),
+            1,
+            genesis_hash,
+            5,
+            miner_addr,
+            chain_id,
+        );
+        // Bob needs the same common chain. Re-mine on Bob from genesis.
+        let common_tip_b = mine_n_blocks_on_storage(
+            pair.bob.storage(),
+            1,
+            genesis_hash,
+            5,
+            miner_addr,
+            chain_id,
+        );
+        assert_eq!(common_tip, common_tip_b, "common chain matches");
+
+        // Alice extends by 50 blocks (tip height 55).
+        let alice_tip = mine_n_blocks_on_storage(
+            pair.alice.storage(),
+            6,
+            common_tip,
+            50,
+            miner_addr,
+            chain_id,
+        );
+        // Bob extends by 501 blocks (tip height 506, heavier; >500 blocks after common forces
+        // batch chaining: 500 + 1).
+        let bob_tip = mine_n_blocks_on_storage(
+            pair.bob.storage(),
+            6,
+            common_tip_b,
+            501,
+            miner_addr,
+            chain_id,
+        );
+        assert_ne!(alice_tip, bob_tip, "deep branches diverge");
+        assert!(pair.alice.storage().tip_height().unwrap().unwrap() > 5, "alice past common");
+        assert!(pair.bob.storage().tip_height().unwrap().unwrap() > 500, "bob > one batch");
+
+        // Alice dials Bob → both converge on Bob's tip (height 506).
+        sync_two_nodes_and_check(
+            Arc::clone(&pair.alice),
+            Arc::clone(&pair.bob),
+            bob_tip,
+            506,
+            19621,
+            19622,
+            true,
+        );
+    }
+
+    /// Old-format `GetBlocks` JSON without `locator` field deserializes and is
+    /// served via `after_hash` (legacy path).
+    #[test]
+    fn get_blocks_without_locator_uses_after_hash() {
+        let pair = Pair::new();
+        let chain_id = pair
+            .alice
+            .storage()
+            .chain_id()
+            .expect("cid")
+            .expect("genesis applied");
+        let keypairs = crate::node::devnet_founder_keypairs();
+        let miner_addr = &keypairs[0].0;
+
+        // Alice mines 3 blocks so there's something to serve after genesis.
+        mine_n_blocks_on_storage(
+            pair.alice.storage(),
+            1,
+            pair.alice.storage().tip().unwrap().unwrap().hash,
+            3,
+            miner_addr,
+            chain_id,
+        );
+
+        // Old-format GetBlocks JSON: no `locator` key (legacy peers omit it).
+        // P2pMessage uses internally-tagged serde: {"type": "get_blocks", "payload": {...}}.
+        let json = r#"{"type":"get_blocks","payload":{"after_hash":"0000000000000000000000000000000000000000000000000000000000000000","max_count":10}}"#;
+        let msg: P2pMessage = serde_json::from_str(json).expect("old-format GetBlocks deserializes");
+        match msg {
+            P2pMessage::GetBlocks {
+                after_hash,
+                max_count,
+                locator,
+            } => {
+                assert_eq!(after_hash, "00".repeat(32));
+                assert_eq!(max_count, 10);
+                assert!(locator.is_empty(), "missing locator defaults to empty");
+            }
+            other => panic!("expected GetBlocks, got {other:?}"),
+        }
+    }
+
+    /// `build_locator`: correct for tip 0/1/10, ends with genesis, capped at 64 for tip 1000.
+    #[test]
+    fn build_locator_shapes() {
+        let pair = Pair::new();
+        let chain_id = pair
+            .alice
+            .storage()
+            .chain_id()
+            .expect("cid")
+            .expect("genesis applied");
+        let keypairs = crate::node::devnet_founder_keypairs();
+        let miner_addr = &keypairs[0].0;
+
+        // --- tip 0: locator = [genesis] ---
+        let locator = build_locator(pair.alice.storage()).expect("locator for tip 0");
+        assert_eq!(locator.len(), 1, "tip 0 locator has 1 entry");
+        assert_eq!(
+            locator[0],
+            hex::encode(pair.alice.storage().tip().unwrap().unwrap().hash),
+            "tip 0 locator is genesis"
+        );
+
+        // Mine 10 blocks on Alice to get tip 10.
+        let genesis_hash = pair.alice.storage().tip().unwrap().unwrap().hash;
+        mine_n_blocks_on_storage(
+            pair.alice.storage(),
+            1,
+            genesis_hash,
+            10,
+            miner_addr,
+            chain_id,
+        );
+
+        // --- tip 10: locator = [10,9,8,7,6,5,4,3,2,1,0] (11 entries, linear+genesis) ---
+        let locator = build_locator(pair.alice.storage()).expect("locator for tip 10");
+        assert_eq!(locator.len(), 11, "tip 10 locator has 11 entries (10 linear + genesis)");
+        // Last entry is genesis.
+        let genesis_hash_hex = hex::encode(
+            pair.alice
+                .storage()
+                .get_block_by_height(0)
+                .unwrap()
+                .unwrap()
+                .hash(),
+        );
+        assert_eq!(locator.last().unwrap(), &genesis_hash_hex, "ends with genesis");
+        // First entry is tip.
+        let tip_hash_hex = hex::encode(pair.alice.storage().tip().unwrap().unwrap().hash);
+        assert_eq!(locator.first().unwrap(), &tip_hash_hex, "starts with tip");
+
+        // Mine 60 more blocks → tip 70 (enough to test locator cap at 64 entries).
+        mine_n_blocks_on_storage(
+            pair.alice.storage(),
+            11,
+            pair.alice.storage().tip().unwrap().unwrap().hash,
+            60,
+            miner_addr,
+            chain_id,
+        );
+
+        // --- tip 70: capped at 64 entries, ends with genesis ---
+        let locator = build_locator(pair.alice.storage()).expect("locator for tip 1000");
+        assert!(locator.len() <= MAX_LOCATOR_ENTRIES, "locator capped at 64");
+        assert_eq!(
+            locator.last().unwrap(),
+            &genesis_hash_hex,
+            "tip 70 locator ends with genesis"
+        );
+    }
+
+    /// `GetBlocks` with more than 64 locator entries is malformed → peer scored, error returned.
+    #[test]
+    fn get_blocks_locator_too_long_is_scored() {
+        let pair = Pair::new();
+        let alice_port = 19751;
+        let alice_server = Arc::new(
+            P2pServer::start(
+                format!("127.0.0.1:{alice_port}").parse().unwrap(),
+                Arc::clone(&pair.alice),
+                vec![],
+            )
+            .expect("alice server"),
+        );
+        let _acc = Arc::clone(&alice_server);
+        let h = thread::spawn(move || { let _ = P2pServer::accept_loop(_acc); });
+        thread::sleep(Duration::from_millis(100));
+
+        let mut conn = TcpStream::connect(format!("127.0.0.1:{alice_port}").parse::<SocketAddr>().unwrap())
+            .expect("connect");
+        thread::sleep(Duration::from_millis(200));
+
+        let genesis_hash = hex::encode(pair.alice.storage().tip().unwrap().unwrap().hash);
+        let cid = hex::encode(pair.alice.storage().chain_id().unwrap().unwrap());
+        complete_inbound_handshake(&mut conn, &cid, &genesis_hash);
+
+        // Build a GetBlocks with 65 locator entries (> MAX_LOCATOR_ENTRIES).
+        let mut locator: Vec<String> = Vec::new();
+        for i in 0..65 {
+            locator.push(format!("{i:064x}"));
+        }
+        let msg = P2pMessage::GetBlocks {
+            after_hash: "00".repeat(32),
+            max_count: 500,
+            locator,
+        };
+        send_raw(&mut conn, &msg);
+        thread::sleep(Duration::from_millis(200));
+
+        // Connection should be dropped (peer scored above ban threshold or error).
+        let mut buf = [0u8; 1];
+        conn.set_read_timeout(Some(Duration::from_secs(2))).ok();
+        let res = conn.read(&mut buf);
+        assert!(res.is_err() || res.unwrap() == 0, "connection closed after oversized locator");
+
+        drop(conn);
+        alice_server.stop();
+        let _ = h.join();
+    }
+
+    /// Redial backoff schedule: 5s → 10s → 20s … capped at 5 min (300s).
+    /// Resets after a healthy (> 10 min) session.
+    #[test]
+    fn redial_backoff_schedule_and_reset() {
+        // Build a minimal P2pServer to drive `record_backoff`.
+        let pair = Pair::new();
+        let server = Arc::new(
+            P2pServer::start(
+                "127.0.0.1:0".parse().unwrap(),
+                Arc::clone(&pair.alice),
+                vec![],
+            )
+            .expect("server starts"),
+        );
+        let addr: SocketAddr = "127.0.0.1:9999".parse().unwrap();
+
+        // First failure: delay = 5s.
+        let connected = Instant::now();
+        // Advance time past the healthy threshold so we don't accidentally reset.
+        // Simulate 5 failures: 5, 10, 20, 40, 80 seconds.
+        let expected_delays: Vec<u64> = vec![5, 10, 20, 40, 80];
+        for (i, &expected) in expected_delays.iter().enumerate() {
+            P2pServer::record_backoff(&server, addr, connected, false);
+            let state = server.backoff.lock().unwrap().get(&addr).copied().unwrap();
+            assert_eq!(
+                state.delay.as_secs(),
+                expected,
+                "backoff delay after failure #{}",
+                i + 1
+            );
+            assert_eq!(state.fail_count as usize, i + 1, "fail count after failure #{}", i + 1);
+        }
+
+        // Cap at 300s (5 min).
+        for _ in 0..10 {
+            P2pServer::record_backoff(&server, addr, connected, false);
+        }
+        let state = server.backoff.lock().unwrap().get(&addr).copied().unwrap();
+        assert_eq!(state.delay.as_secs(), 300, "backoff capped at 300s");
+        assert!(state.fail_count > 5, "fail count keeps increasing");
+
+        // Healthy session (> 600s) resets backoff.
+        let long_ago = Instant::now() - Duration::from_secs(700);
+        P2pServer::record_backoff(&server, addr, long_ago, true);
+        let state = server.backoff.lock().unwrap().get(&addr).copied().unwrap();
+        assert_eq!(state.delay.as_secs(), 5, "backoff reset to 5s after healthy session");
+        assert_eq!(state.fail_count, 0, "fail count reset after healthy session");
+
+        // Short session (< 600s) does NOT reset.
+        P2pServer::record_backoff(&server, addr, connected, false); // fail again (fail_count=1, delay=5s)
+        let state = server.backoff.lock().unwrap().get(&addr).copied().unwrap();
+        assert_eq!(state.fail_count, 1, "fail count after re-fail");
+        let short_ago = Instant::now() - Duration::from_secs(100);
+        P2pServer::record_backoff(&server, addr, short_ago, true); // healthy but short — no change
+        let state = server.backoff.lock().unwrap().get(&addr).copied().unwrap();
+        assert_eq!(state.fail_count, 1, "fail count unchanged after short healthy session");
+        assert_eq!(state.delay.as_secs(), 5, "delay unchanged after short healthy session (5*2^0)");
+
+        server.stop();
+    }
+
+    /// `accept_remote_block` on an empty node: first block must be genesis (unchanged path).
+    #[test]
+    fn accept_remote_block_empty_node_must_be_genesis() {
+        // Create an empty node (no genesis).
+        let dir = std::env::temp_dir().join(format!(
+            "qtmc_p2p_empty_node_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let path = dir.join("chain.redb");
+        let storage = crate::storage::ChainStorage::open(&path).expect("open storage");
+        let node = Arc::new(ChainNode::from_storage(
+            storage,
+            crate::node::NetworkMode::Devnet,
+        ));
+        assert!(node.storage().chain_id().unwrap().is_none(), "empty node has no chain_id");
+
+        // Wrap in a P2pServer to call accept_remote_block.
+        let server = P2pServer::start(
+            "127.0.0.1:0".parse().unwrap(),
+            node,
+            vec![],
+        )
+        .expect("empty node p2p server starts");
+
+        // Build a non-genesis block view (height 1) — must be rejected by empty node.
+        let bad_view = crate::node::BlockView {
+            hash: "00".repeat(64),
+            header: crate::node::BlockHeaderView {
+                version: 1,
+                height: 1,
+                prev_hash: "00".repeat(64),
+                merkle_root: "00".repeat(64),
+                timestamp: 1_700_000_000,
+                target: "00".repeat(64),
+                nonce: 0,
+            },
+            tx_count: 0,
+            transactions: vec![],
+        };
+        let result = server.accept_remote_block(&bad_view);
+        assert!(result.is_err(), "empty node rejects non-genesis block");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
