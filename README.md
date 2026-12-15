@@ -10,6 +10,8 @@ Quantum Cash is a transparent, post-quantum Layer-1 cryptocurrency. Every transa
 
 Full protocol rules are in [PROTOCOL.md](PROTOCOL.md).
 
+> **Experimental software.** Quantum Cash is an experimental, community-run project, provided "as is" with no warranty. The public seed node (`seed1.qtmc.polyhoo.com`) and any public API or MCP endpoints are run on a best-effort basis: they may be slow, change, or go offline at any time without notice. Run your own node, keep your own wallet backups, and don't depend on these services for anything critical. See [Disclaimer](#disclaimer).
+
 ## What's in this repository
 
 One Rust crate builds three programs:
@@ -122,4 +124,9 @@ See [SECURITY.md](SECURITY.md) for how to report a vulnerability.
 
 Apache License 2.0. See [LICENSE](LICENSE).
 
-This software is provided "as is", without warranty of any kind. Cryptocurrency carries real financial risk; nothing in this repository is investment advice.
+## Disclaimer
+
+- Quantum Cash is **experimental software**, provided "as is", without warranty of any kind (see the Apache-2.0 licence). It may contain bugs, and network rules may change through coordinated upgrades.
+- **No uptime guarantee.** Public seed nodes and any public API or MCP endpoints are run on a best-effort basis. They may be slow, change, or go offline at any time without notice, and their data may lag the chain. The seed only helps new nodes find the network; a synced node with peers keeps working without it. For anything important, use your own node.
+- **You control your keys.** Lost keystore files or passphrases cannot be recovered by anyone. Keep offline backups.
+- Cryptocurrency carries real financial risk. Nothing in this repository is investment advice or an offer to buy or sell anything.
