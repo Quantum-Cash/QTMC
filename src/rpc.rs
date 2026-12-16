@@ -312,6 +312,11 @@ fn dispatch_method(
             let stats = node.get_supply_stats().map_err(map_node_err)?;
             to_value(stats)
         }
+        "get_miner_stats" => {
+            let blocks = parse_blocks_param(params)?;
+            let stats = node.get_miner_stats(blocks).map_err(map_node_err)?;
+            to_value(stats)
+        }
         "get_chain_info" => {
             let info = node.get_chain_info().map_err(map_node_err)?;
             to_value(info)
@@ -386,6 +391,30 @@ fn parse_address_param(params: Value) -> Result<String, (i64, String)> {
         -32602,
         "expected {\"address\": \"qtmc1...\"} or [\"qtmc1...\"]".to_string(),
     ))
+}
+
+/// Parse the `blocks` param for `get_miner_stats`.
+///
+/// Accepts `{"blocks": N}` or `[N]`. Missing/null params use the default of 1000.
+/// The value is clamped to `1..=2000`.
+fn parse_blocks_param(params: Value) -> Result<u64, (i64, String)> {
+    let raw: Option<u64> = if let Ok(MinerStatsParam { blocks }) =
+        serde_json::from_value::<MinerStatsParam>(params.clone())
+    {
+        blocks
+    } else if let Ok([n]) = serde_json::from_value::<[u64; 1]>(params.clone()) {
+        Some(n)
+    } else if params.is_null() {
+        None
+    } else {
+        return Err((-32602, "expected {\"blocks\": <u64>} or [<u64>]".to_string()));
+    };
+    Ok(raw.unwrap_or(1000).clamp(1, 2000))
+}
+
+#[derive(Debug, Deserialize)]
+struct MinerStatsParam {
+    blocks: Option<u64>,
 }
 
 fn to_value<T: Serialize>(value: T) -> Result<Value, (i64, String)> {

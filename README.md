@@ -10,7 +10,9 @@ Quantum Cash is a transparent, post-quantum Layer-1 cryptocurrency. Every transa
 
 Full protocol rules are in [PROTOCOL.md](PROTOCOL.md).
 
-> **Experimental software.** Quantum Cash is an experimental, community-run project, provided "as is" with no warranty. The public seed node (`seed1.qtmc.polyhoo.com`) and any public API or MCP endpoints are run on a best-effort basis: they may be slow, change, or go offline at any time without notice. Run your own node, keep your own wallet backups, and don't depend on these services for anything critical. See [Disclaimer](#disclaimer).
+**Links:** website [www.qtmc.fyi](https://www.qtmc.fyi) · public read-only API `https://api.qtmc.fyi/v1/stats` · MCP server for AI assistants `https://mcp.qtmc.fyi/mcp` · seed `seed1.qtmc.fyi:9333`
+
+> **Experimental software.** Quantum Cash is an experimental, community-run project, provided "as is" with no warranty. The public seed node (`seed1.qtmc.fyi`) and any public API or MCP endpoints are run on a best-effort basis: they may be slow, change, or go offline at any time without notice. Run your own node, keep your own wallet backups, and don't depend on these services for anything critical. See [Disclaimer](#disclaimer).
 
 ## What's in this repository
 
@@ -37,7 +39,7 @@ Or build the node image with Docker: `docker build -t qtmc-node:local .`
 ## Run a node
 
 ```bash
-./target/release/qtmc-node --data-dir ./data --peer seed1.qtmc.polyhoo.com:9333
+./target/release/qtmc-node --data-dir ./data --peer seed1.qtmc.fyi:9333
 ```
 
 On first start the node builds mainnet Block 0 from the genesis file compiled into the binary, checks it against the expected hash `709f4daf2412e5b7129838fb736639c9ddc8af3076cbf9cf14e1409f5d70e82c`, then syncs the chain from its peers. No manifest or extra files are needed.
@@ -47,7 +49,7 @@ With Docker:
 ```bash
 docker run -d --name qtmc-node --restart unless-stopped \
   -p 9333:9333 -v qtmc-data:/data qtmc-node:local \
-  --data-dir /data --rpc-bind 127.0.0.1:9332 --peer seed1.qtmc.polyhoo.com:9333
+  --data-dir /data --rpc-bind 127.0.0.1:9332 --peer seed1.qtmc.fyi:9333
 ```
 
 or simply `docker compose up -d` (it peers with seed1 by default; set `QTMC_PEER=host:port` to use another seed).
@@ -62,11 +64,19 @@ Public seed nodes (P2P port 9333):
 
 | Seed | Address |
 |---|---|
-| seed1 | `seed1.qtmc.polyhoo.com:9333` |
+| seed1 | `seed1.qtmc.fyi:9333` |
+
+The older name `seed1.qtmc.polyhoo.com:9333` points to the same node and keeps working, so existing setups don't need to change.
 
 Use one or more as `--peer`. More seeds will be added here as the network grows.
 
 ### Upgrading
+
+**v0.1.2 (optional, no node behaviour change).** The Docker image now also contains
+`qtmc-wallet` and `qtmc-mcp-wallet`, so you can create a wallet and send without installing
+Rust (see [Wallet with Docker](#wallet-with-docker-no-rust)). Adds a read-only `get_miner_stats`
+RPC (block share per coinbase address over the last N blocks). The default seed is now
+`seed1.qtmc.fyi`. Same chain and protocol as v0.1.1; rebuild whenever convenient.
 
 **v0.1.1 (recommended for every node, especially miners).** Fixes chain sync after a fork: a v0.1.0
 node that ended up on a different branch than its peer could reject the peer's Block 0, disconnect
@@ -87,7 +97,7 @@ Your data directory is kept. Restart the node after rebuilding.
 Add `--mine <your qtmc1… address>` to the node command. Block rewards (currently 2.27864583 QTMC per block, halving every 4 years) become spendable after 100 blocks.
 
 ```bash
-./target/release/qtmc-node --data-dir ./data --peer seed1.qtmc.polyhoo.com:9333 --mine <your-qtmc1-address>
+./target/release/qtmc-node --data-dir ./data --peer seed1.qtmc.fyi:9333 --mine <your-qtmc1-address>
 ```
 
 ## Wallet
@@ -103,6 +113,36 @@ qtmc-wallet send --keystore my-wallet.json --to <qtmc1…> --amount 100000000
 ```
 
 `--amount` is in base units (100000000 = 1 QTMC). The fee is computed automatically at the minimum relay fee of 1 base unit per byte, about 0.000055 QTMC for a normal send. Use `--fee-rate <units/byte>` to pay more, or `--fee <units>` to set it exactly.
+
+### Wallet with Docker (no Rust)
+
+The `qtmc-node:local` image you build for the node also ships `qtmc-wallet`. Run it with
+`--entrypoint qtmc-wallet` and mount the folder where the keystore should live at `/wallet`.
+
+```bash
+# Linux / macOS (run in the folder where you want my-wallet.json)
+docker run --rm -it --user "$(id -u):$(id -g)" -v "$PWD":/wallet -w /wallet \
+  --entrypoint qtmc-wallet qtmc-node:local keygen --out my-wallet.json
+```
+
+```powershell
+# Windows PowerShell
+docker run --rm -it -v "${PWD}:/wallet" -w /wallet `
+  --entrypoint qtmc-wallet qtmc-node:local keygen --out my-wallet.json
+```
+
+To send, join the network of your running node container (named `qtmc-miner` here) so the
+wallet can reach its loopback-only RPC:
+
+```bash
+docker run --rm -it --network container:qtmc-miner --user "$(id -u):$(id -g)" \
+  -v "$PWD":/wallet -w /wallet --entrypoint qtmc-wallet qtmc-node:local \
+  send --keystore my-wallet.json --to <qtmc1…> --amount 100000000
+```
+
+On Linux, `--user "$(id -u):$(id -g)"` lets the container (which otherwise runs as uid 10001)
+write the keystore into your own folder. Windows PowerShell: drop `--user`, use `${PWD}` and
+backticks.
 
 **Back up your wallet.** The keystore file is encrypted with your passphrase (Argon2id + AES-256-GCM). You need **both** the file and the passphrase to spend. Keep a copy of the file offline (for example on an encrypted USB drive) and store the passphrase separately. If you lose either one, the coins cannot be recovered by anyone.
 

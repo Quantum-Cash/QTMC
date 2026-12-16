@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -550,6 +550,26 @@ pub struct SupplyStatsResponse {
     pub stats_window_blocks: u64,
 }
 
+/// Read-only miner-share stats for the active chain: group the last `N` blocks
+/// (excluding Block 0) by coinbase output[0] address.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MinerEntry {
+    pub address: String,
+    pub blocks: u64,
+    pub share: f64,
+}
+
+/// Miner-share stats for a block window. `share = blocks / window_blocks`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MinerStatsResponse {
+    pub tip_height: u64,
+    pub window_blocks: u64,
+    pub miners: Vec<MinerEntry>,
+}
+
+/// Cache key for `get_miner_stats`: (tip hash, clamped block count).
+type MinerStatsCacheKey = ([u8; 32], u64);
+
 /// Stateful Quantum Cash node coordinating `ChainStorage` and the in-memory mempool.
 pub struct ChainNode {
     storage: ChainStorage,
@@ -570,6 +590,8 @@ pub struct ChainNode {
     relay_tx: Option<mpsc::Sender<Transaction>>,
     /// Tip-hash keyed cache for `get_supply_stats`. Recomputed only when the tip changes.
     supply_stats_cache: Mutex<Option<([u8; 32], SupplyStatsResponse)>>,
+    /// (tip hash, clamped block count) keyed cache for `get_miner_stats`.
+    miner_stats_cache: Mutex<Option<(MinerStatsCacheKey, MinerStatsResponse)>>,
 }
 
 impl ChainNode {
@@ -588,6 +610,7 @@ impl ChainNode {
             max_block_bytes: crate::MAX_BLOCK_BYTES,
             relay_tx: None,
             supply_stats_cache: Mutex::new(None),
+            miner_stats_cache: Mutex::new(None),
         })
     }
 
@@ -615,6 +638,7 @@ impl ChainNode {
             max_block_bytes,
             relay_tx: None,
             supply_stats_cache: Mutex::new(None),
+            miner_stats_cache: Mutex::new(None),
         })
     }
 
@@ -633,6 +657,7 @@ impl ChainNode {
             max_block_bytes: crate::MAX_BLOCK_BYTES,
             relay_tx: None,
             supply_stats_cache: Mutex::new(None),
+            miner_stats_cache: Mutex::new(None),
         }
     }
 
@@ -957,6 +982,111 @@ impl ChainNode {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             *cache = Some((tip_hash, response.clone()));
+        }
+        Ok(response)
+    }
+
+    /// Read-only miner-share stats for the last `blocks` blocks of the active chain
+    /// (excluding Block 0), grouped by coinbase output[0] address.
+    ///
+    /// `blocks` is clamped to `1..=2000`. The result is cached by `(tip hash, N)` and
+    /// recomputed only when the tip or the window size changes.
+    pub fn get_miner_stats(&self, blocks: u64) -> Result<MinerStatsResponse, NodeError> {
+        let tip = self
+            .storage
+            .tip()?
+            .ok_or(NodeError::ChainNotInitialized)?;
+        let tip_hash = tip.hash;
+        let n = blocks.clamp(1, 2000);
+
+        // Return the cached value when (tip hash, N) has not changed.
+        {
+            let cache = self
+                .miner_stats_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_key, cached)) = cache.as_ref() {
+                if *cached_key == (tip_hash, n) {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+
+        let tip_height = tip.height;
+        // Window: the last `n` blocks of the active chain, excluding Block 0.
+        let start = tip_height
+            .saturating_sub(n)
+            .saturating_add(1)
+            .max(1);
+        let window_blocks = if start <= tip_height {
+            tip_height - start + 1
+        } else {
+            0
+        };
+
+        // Count blocks per coinbase output[0] address.
+        let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+        for h in start..=tip_height {
+            let block = self
+                .storage
+                .get_block_by_height(h)?
+                .ok_or_else(|| NodeError::Storage(StorageError::BlockNotFound(tip_hash)))?;
+            if let Some(coinbase) = block.transactions.first() {
+                if let Some(output) = coinbase.outputs.first() {
+                    *counts.entry(output.address.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+
+        // Sort by blocks desc, then address asc for determinism.
+        let mut entries: Vec<(String, u64)> = counts.into_iter().collect();
+        entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let window = window_blocks as f64;
+        let mut miners: Vec<MinerEntry> = Vec::new();
+        let mut others_blocks: u64 = 0;
+        let mut others_count: usize = 0;
+        for (i, (address, block_count)) in entries.into_iter().enumerate() {
+            if i < 50 {
+                miners.push(MinerEntry {
+                    address,
+                    blocks: block_count,
+                    share: if window > 0.0 {
+                        block_count as f64 / window
+                    } else {
+                        0.0
+                    },
+                });
+            } else {
+                others_blocks += block_count;
+                others_count += 1;
+            }
+        }
+        if others_count > 0 {
+            miners.push(MinerEntry {
+                address: "others".to_string(),
+                blocks: others_blocks,
+                share: if window > 0.0 {
+                    others_blocks as f64 / window
+                } else {
+                    0.0
+                },
+            });
+        }
+
+        let response = MinerStatsResponse {
+            tip_height,
+            window_blocks,
+            miners,
+        };
+
+        // Cache by (tip hash, N).
+        {
+            let mut cache = self
+                .miner_stats_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *cache = Some(((tip_hash, n), response.clone()));
         }
         Ok(response)
     }
@@ -2862,5 +2992,195 @@ mod tests {
         };
         let resp2 = crate::rpc::dispatch_rpc(req2, &node);
         assert!(resp2.error.is_none());
+    }
+
+    // ----- get_miner_stats tests -----
+
+    #[test]
+    fn miner_stats_two_miners_alternating() {
+        let db = TestDb::new("miner_alt");
+        let node = ChainNode::open_with_limits(
+            &db.path,
+            NetworkMode::Devnet,
+            100,
+            usize::MAX,
+            crate::MAX_BLOCK_TXS,
+            crate::MAX_BLOCK_BYTES,
+        )
+        .expect("open succeeds");
+        node.bootstrap_genesis(None).expect("genesis bootstraps");
+
+        let addr0 = &devnet_founder_addresses()[0];
+        let addr1 = &devnet_founder_addresses()[1];
+        // Blocks 1,3,5,7 -> addr0 (4 blocks); blocks 2,4,6 -> addr1 (3 blocks).
+        for i in 1..=7 {
+            let who = if i % 2 == 1 { addr0 } else { addr1 };
+            node.mine_next_block(who, &std::sync::atomic::AtomicBool::new(false))
+                .expect("block mined");
+        }
+        assert_eq!(node.storage().tip_height().expect("tip readable"), Some(7));
+
+        // Default window (1000) covers all 7 mined blocks.
+        let stats = node.get_miner_stats(1000).expect("get_miner_stats");
+        assert_eq!(stats.tip_height, 7);
+        assert_eq!(stats.window_blocks, 7);
+        assert_eq!(stats.miners.len(), 2);
+        // Sorted by blocks desc.
+        assert_eq!(stats.miners[0].address, addr0.as_str());
+        assert_eq!(stats.miners[0].blocks, 4);
+        assert!((stats.miners[0].share - 4.0 / 7.0).abs() < 1e-9);
+        assert_eq!(stats.miners[1].address, addr1.as_str());
+        assert_eq!(stats.miners[1].blocks, 3);
+        assert!((stats.miners[1].share - 3.0 / 7.0).abs() < 1e-9);
+        // Shares sum to 1.0.
+        let share_sum: f64 = stats.miners.iter().map(|m| m.share).sum();
+        assert!((share_sum - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn miner_stats_window_larger_than_chain() {
+        let db = TestDb::new("miner_big_window");
+        let node = ChainNode::open_with_limits(
+            &db.path,
+            NetworkMode::Devnet,
+            100,
+            usize::MAX,
+            crate::MAX_BLOCK_TXS,
+            crate::MAX_BLOCK_BYTES,
+        )
+        .expect("open succeeds");
+        node.bootstrap_genesis(None).expect("genesis bootstraps");
+
+        let addr0 = &devnet_founder_addresses()[0];
+        for _ in 1..=3 {
+            node.mine_next_block(addr0, &std::sync::atomic::AtomicBool::new(false))
+                .expect("block mined");
+        }
+        // Requested 1000 but chain only has 3 mined blocks -> window_blocks == 3.
+        let stats = node.get_miner_stats(1000).expect("get_miner_stats");
+        assert_eq!(stats.tip_height, 3);
+        assert_eq!(stats.window_blocks, 3);
+        assert_eq!(stats.miners.len(), 1);
+        assert_eq!(stats.miners[0].address, addr0.as_str());
+        assert_eq!(stats.miners[0].blocks, 3);
+        assert!((stats.miners[0].share - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn miner_stats_clamp_blocks() {
+        let db = TestDb::new("miner_clamp");
+        let node = ChainNode::open_with_limits(
+            &db.path,
+            NetworkMode::Devnet,
+            100,
+            usize::MAX,
+            crate::MAX_BLOCK_TXS,
+            crate::MAX_BLOCK_BYTES,
+        )
+        .expect("open succeeds");
+        node.bootstrap_genesis(None).expect("genesis bootstraps");
+
+        let addr0 = &devnet_founder_addresses()[0];
+        for _ in 1..=5 {
+            node.mine_next_block(addr0, &std::sync::atomic::AtomicBool::new(false))
+                .expect("block mined");
+        }
+
+        // blocks = 0 clamps to 1: only the last block's miner is in the window.
+        let stats = node.get_miner_stats(0).expect("clamp 0 -> 1");
+        assert_eq!(stats.window_blocks, 1);
+        assert_eq!(stats.miners[0].blocks, 1);
+
+        // blocks = 5000 clamps to 2000: all 5 mined blocks are in the window.
+        let stats = node.get_miner_stats(5000).expect("clamp 5000 -> 2000");
+        assert_eq!(stats.window_blocks, 5);
+        assert_eq!(stats.miners[0].blocks, 5);
+    }
+
+    #[test]
+    fn miner_stats_cache_refreshes_after_new_block() {
+        let db = TestDb::new("miner_cache");
+        let node = ChainNode::open_with_limits(
+            &db.path,
+            NetworkMode::Devnet,
+            100,
+            usize::MAX,
+            crate::MAX_BLOCK_TXS,
+            crate::MAX_BLOCK_BYTES,
+        )
+        .expect("open succeeds");
+        node.bootstrap_genesis(None).expect("genesis bootstraps");
+
+        let addr0 = &devnet_founder_addresses()[0];
+        let before = node.get_miner_stats(1000).expect("initial stats");
+        assert_eq!(before.tip_height, 0);
+        assert_eq!(before.window_blocks, 0);
+        assert!(before.miners.is_empty());
+        // Same tip -> cached, identical object.
+        assert_eq!(node.get_miner_stats(1000).expect("cached"), before);
+
+        // New block -> new tip hash -> refreshed stats.
+        node.mine_next_block(addr0, &std::sync::atomic::AtomicBool::new(false))
+            .expect("block mined");
+        let after = node.get_miner_stats(1000).expect("refreshed stats");
+        assert_ne!(after.tip_height, before.tip_height);
+        assert_eq!(after.tip_height, before.tip_height + 1);
+        assert_eq!(after.window_blocks, 1);
+        assert_eq!(after.miners[0].blocks, 1);
+    }
+
+    #[test]
+    fn miner_stats_rpc_default_and_params() {
+        let db = TestDb::new("miner_rpc");
+        let node = ChainNode::open_with_limits(
+            &db.path,
+            NetworkMode::Devnet,
+            100,
+            usize::MAX,
+            crate::MAX_BLOCK_TXS,
+            crate::MAX_BLOCK_BYTES,
+        )
+        .expect("open succeeds");
+        node.bootstrap_genesis(None).expect("genesis bootstraps");
+
+        let addr0 = &devnet_founder_addresses()[0];
+        node.mine_next_block(addr0, &std::sync::atomic::AtomicBool::new(false))
+            .expect("block mined");
+
+        // Null params -> default 1000.
+        let req = crate::rpc::JsonRpcRequest {
+            jsonrpc: None,
+            id: serde_json::Value::Null,
+            method: "get_miner_stats".to_string(),
+            params: serde_json::Value::Null,
+        };
+        let resp = crate::rpc::dispatch_rpc(req, &node);
+        assert!(resp.error.is_none());
+        let result = resp.result.expect("result present");
+        assert_eq!(result["window_blocks"].as_u64(), Some(1));
+
+        // {"blocks": 2} window.
+        let req2 = crate::rpc::JsonRpcRequest {
+            jsonrpc: None,
+            id: serde_json::Value::Null,
+            method: "get_miner_stats".to_string(),
+            params: serde_json::json!({"blocks": 2}),
+        };
+        let resp2 = crate::rpc::dispatch_rpc(req2, &node);
+        assert!(resp2.error.is_none());
+        let result2 = resp2.result.expect("result present");
+        assert_eq!(result2["window_blocks"].as_u64(), Some(1));
+
+        // Array form [2].
+        let req3 = crate::rpc::JsonRpcRequest {
+            jsonrpc: None,
+            id: serde_json::Value::Null,
+            method: "get_miner_stats".to_string(),
+            params: serde_json::json!([2]),
+        };
+        let resp3 = crate::rpc::dispatch_rpc(req3, &node);
+        assert!(resp3.error.is_none());
+        let result3 = resp3.result.expect("result present");
+        assert_eq!(result3["window_blocks"].as_u64(), Some(1));
     }
 }
