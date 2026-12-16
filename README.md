@@ -66,8 +66,6 @@ Public seed nodes (P2P port 9333):
 |---|---|
 | seed1 | `seed1.qtmc.fyi:9333` |
 
-The older name `seed1.qtmc.polyhoo.com:9333` points to the same node and keeps working, so existing setups don't need to change.
-
 Use one or more as `--peer`. More seeds will be added here as the network grows.
 
 ### Upgrading
