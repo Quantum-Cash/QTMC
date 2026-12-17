@@ -351,7 +351,55 @@ pub struct ChainInfoResponse {
     pub total_minted_units: u64,
     pub max_supply_units: u64,
     pub mempool_size: usize,
+    /// `true` while finality (max reorg depth) is enforced: tip under 2 h old and no
+    /// `--allow-deep-reorg`.
+    #[serde(default)]
+    pub finality_active: bool,
+    /// Lowest height a reorg may still fork at (`tip - MAX_REORG_DEPTH`) when enforced.
+    #[serde(default)]
+    pub finalized_height: Option<u64>,
 }
+
+/// Read-only network health for monitoring and alerts (`get_network_health`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NetworkHealthResponse {
+    pub tip_height: u64,
+    pub tip_hash: String,
+    pub tip_timestamp: u64,
+    /// Node clock when computed.
+    pub now: u64,
+    pub secs_since_last_block: u64,
+    /// Active-chain blocks with a timestamp in the last hour (target ~120).
+    pub blocks_last_hour: u64,
+    /// Estimated network hashrate (H/s) from cumulative work over the last 1 h / 24 h.
+    pub hashrate_1h_hps: Option<f64>,
+    pub hashrate_24h_hps: Option<f64>,
+    /// `hashrate_1h / hashrate_24h` (1.0 = steady; < 0.5 trips `hashrate_drop`).
+    pub hashrate_ratio: Option<f64>,
+    /// Largest single miner (coinbase output[0]) over the last `miner_window_blocks`.
+    pub top_miner_address: Option<String>,
+    pub top_miner_share: Option<f64>,
+    pub miner_window_blocks: u64,
+    pub finality_active: bool,
+    pub finalized_height: Option<u64>,
+    pub max_reorg_depth: u64,
+    /// Most recent heavier branch refused by finality (hidden chain, or we were isolated).
+    pub deep_fork_refused: Option<crate::storage::DeepForkRefusal>,
+    /// Alert codes currently tripped: `no_block_10m`, `hashrate_drop`, `majority_miner`,
+    /// `deep_fork_refused` (refusal in the last 24 h).
+    pub alerts: Vec<String>,
+}
+
+/// Alert: no new block for this long.
+pub const ALERT_NO_BLOCK_SECS: u64 = 600;
+/// Alert: 1 h hashrate below this fraction of the 24 h hashrate.
+pub const ALERT_HASHRATE_RATIO: f64 = 0.5;
+/// Alert: one miner found more than this share of the last `ALERT_MINER_WINDOW` blocks.
+pub const ALERT_MINER_SHARE: f64 = 0.5;
+/// Block window for the majority-miner alert.
+pub const ALERT_MINER_WINDOW: u64 = 500;
+/// A finality refusal keeps the `deep_fork_refused` alert on for this long.
+pub const ALERT_DEEP_FORK_SECS: u64 = 86_400;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BlockHeaderView {
@@ -597,8 +645,29 @@ pub struct ChainNode {
 impl ChainNode {
     /// Open persistent storage at `<data_dir>/chain.redb`.
     pub fn open(data_dir: impl AsRef<Path>, network: NetworkMode) -> Result<Self, NodeError> {
+        Self::open_with_options(data_dir, network, false)
+    }
+
+    /// Like [`open`](Self::open). `allow_deep_reorg` (`--allow-deep-reorg`) turns finality
+    /// off for this run and forgets earlier finality refusals, so a node that was cut off
+    /// from the network can switch back to the heavier public chain. Use it once.
+    pub fn open_with_options(
+        data_dir: impl AsRef<Path>,
+        network: NetworkMode,
+        allow_deep_reorg: bool,
+    ) -> Result<Self, NodeError> {
         let db_path = data_dir.as_ref().join("chain.redb");
         let storage = ChainStorage::open(db_path)?;
+        if allow_deep_reorg {
+            storage.set_allow_deep_reorg(true);
+            let cleared = storage.clear_finality_rejections()?;
+            eprintln!(
+                "WARNING finality: --allow-deep-reorg is ON for this run: this node will follow \
+                 the heaviest chain even if that undoes more than {} blocks ({cleared} refused \
+                 block(s) forgotten). Restart WITHOUT the flag once it has resynced.",
+                crate::MAX_REORG_DEPTH
+            );
+        }
         Self::check_and_repair_store(&storage)?;
         Ok(Self {
             storage,
@@ -835,6 +904,7 @@ impl ChainNode {
             .unwrap_or_else(|e| e.into_inner())
             .txs
             .len();
+        let finalized_height = self.storage.finalized_height()?;
 
         Ok(ChainInfoResponse {
             network: self.network.as_str().to_string(),
@@ -844,7 +914,143 @@ impl ChainNode {
             total_minted_units,
             max_supply_units: MAX_SUPPLY_UNITS,
             mempool_size,
+            finality_active: finalized_height.is_some(),
+            finalized_height,
         })
+    }
+
+    /// Read-only network health: block rate, hashrate trend, majority miner and finality
+    /// refusals, plus the alert codes that are tripped right now. Cheap: hashrate comes
+    /// from cumulative work (two binary searches), miner share from the cached miner stats.
+    pub fn get_network_health(&self) -> Result<NetworkHealthResponse, NodeError> {
+        let storage = &self.storage;
+        let tip = storage.tip()?.ok_or(NodeError::ChainNotInitialized)?;
+        let tip_block = storage
+            .get_block_by_height(tip.height)?
+            .ok_or(NodeError::ChainNotInitialized)?;
+        let now = storage.now();
+        let tip_timestamp = tip_block.header.timestamp;
+        let secs_since_last_block = now.saturating_sub(tip_timestamp);
+
+        let hour_start = self.height_at_or_before(tip.height, now.saturating_sub(3_600))?;
+        let blocks_last_hour = match hour_start {
+            Some(h) => tip.height - h,
+            None => tip.height,
+        };
+        let hashrate_1h_hps = self.hashrate_since(&tip, tip_timestamp, now, 3_600)?;
+        let hashrate_24h_hps = self.hashrate_since(&tip, tip_timestamp, now, 86_400)?;
+        let hashrate_ratio = match (hashrate_1h_hps, hashrate_24h_hps) {
+            (Some(a), Some(b)) if b > 0.0 => Some(a / b),
+            _ => None,
+        };
+
+        let miners = self.get_miner_stats(ALERT_MINER_WINDOW)?;
+        let top = miners
+            .miners
+            .iter()
+            .max_by(|a, b| a.blocks.cmp(&b.blocks))
+            .cloned();
+
+        let finalized_height = storage.finalized_height()?;
+        let deep_fork_refused = storage.deep_fork_refused()?;
+
+        let mut alerts = Vec::new();
+        if secs_since_last_block >= ALERT_NO_BLOCK_SECS {
+            alerts.push("no_block_10m".to_string());
+        }
+        if hashrate_ratio.is_some_and(|r| r < ALERT_HASHRATE_RATIO) {
+            alerts.push("hashrate_drop".to_string());
+        }
+        if top.as_ref().is_some_and(|m| m.share > ALERT_MINER_SHARE) {
+            alerts.push("majority_miner".to_string());
+        }
+        if deep_fork_refused
+            .as_ref()
+            .is_some_and(|r| now.saturating_sub(r.seen_at) < ALERT_DEEP_FORK_SECS)
+        {
+            alerts.push("deep_fork_refused".to_string());
+        }
+
+        Ok(NetworkHealthResponse {
+            tip_height: tip.height,
+            tip_hash: hex::encode(tip.hash),
+            tip_timestamp,
+            now,
+            secs_since_last_block,
+            blocks_last_hour,
+            hashrate_1h_hps,
+            hashrate_24h_hps,
+            hashrate_ratio,
+            top_miner_address: top.as_ref().map(|m| m.address.clone()),
+            top_miner_share: top.as_ref().map(|m| m.share),
+            miner_window_blocks: miners.window_blocks,
+            finality_active: finalized_height.is_some(),
+            finalized_height,
+            max_reorg_depth: crate::MAX_REORG_DEPTH,
+            deep_fork_refused,
+            alerts,
+        })
+    }
+
+    /// Highest active-chain height `<= max_height` whose block timestamp is `<= ts`
+    /// (binary search; timestamps are near-monotonic thanks to the MTP rule).
+    fn height_at_or_before(&self, max_height: u64, ts: u64) -> Result<Option<u64>, NodeError> {
+        let ts_at = |h: u64| -> Result<u64, NodeError> {
+            Ok(self
+                .storage
+                .get_block_by_height(h)?
+                .map(|b| b.header.timestamp)
+                .unwrap_or(0))
+        };
+        if ts_at(0)? > ts {
+            return Ok(None);
+        }
+        let (mut lo, mut hi) = (0u64, max_height);
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            if ts_at(mid)? <= ts {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        Ok(Some(lo))
+    }
+
+    /// Hashrate (H/s) over the last `window` seconds: cumulative-work difference between
+    /// the tip and the last block before the window (Block 0 if the chain is younger),
+    /// divided by the elapsed time up to `now`. `None` when work is unknown.
+    fn hashrate_since(
+        &self,
+        tip: &crate::storage::ChainTip,
+        tip_timestamp: u64,
+        now: u64,
+        window: u64,
+    ) -> Result<Option<f64>, NodeError> {
+        if tip.height == 0 {
+            return Ok(None);
+        }
+        // Chain younger than the window: measure from Block 0.
+        let start_h = self
+            .height_at_or_before(tip.height, now.saturating_sub(window))?
+            .unwrap_or(0);
+        if start_h >= tip.height {
+            return Ok(Some(0.0)); // no block in the whole window
+        }
+        let Some(start) = self.storage.get_block_by_height(start_h)? else {
+            return Ok(None);
+        };
+        let (Some(w_tip), Some(w_start)) = (
+            self.storage.get_block_work(&tip.hash)?,
+            self.storage.get_block_work(&start.hash())?,
+        ) else {
+            return Ok(None);
+        };
+        let elapsed = now.max(tip_timestamp).saturating_sub(start.header.timestamp);
+        if elapsed == 0 {
+            return Ok(None);
+        }
+        Ok(Some(w_tip.saturating_sub(w_start) as f64 / elapsed as f64))
     }
 
     /// Read-only network/supply/vesting/halving/difficulty stats in one cheap call.

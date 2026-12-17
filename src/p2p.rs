@@ -220,6 +220,18 @@ pub enum P2pError {
     RateLimited,
 }
 
+impl P2pError {
+    /// `true` when a block was refused by finality (a valid block on a too-deep fork).
+    /// Never peer misbehaviour.
+    pub fn is_finality_refusal(&self) -> bool {
+        match self {
+            P2pError::Storage(e) => e.is_finality_refusal(),
+            P2pError::Node(NodeError::Storage(e)) => e.is_finality_refusal(),
+            _ => false,
+        }
+    }
+}
+
 /// Outcome of a completed handshake: the peer's advertised best height.
 #[derive(Debug)]
 struct HandshakeResult {
@@ -982,6 +994,17 @@ impl P2pServer {
                         block.header.height, block.hash
                     );
                     match server.accept_remote_block(&block) {
+                        Err(e) if e.is_finality_refusal() => {
+                            // A valid block on a branch forking below our finalized
+                            // height: not misbehaviour (the peer may be on the other side
+                            // of a split). Keep the connection, and do not count it toward
+                            // batch chaining, so we never keep requesting a refused branch.
+                            eprintln!(
+                                "p2p: refused block height={} hash={} (finality): {e}",
+                                block.header.height, block.hash
+                            );
+                            continue;
+                        }
                         Err(e) => {
                             eprintln!(
                                 "p2p: failed to apply received block height={} hash={}: {e}",
@@ -1495,6 +1518,20 @@ impl P2pServer {
             return Err(P2pError::Node(NodeError::Storage(
                 crate::storage::StorageError::KnownInvalidBlock(header_hash),
             )));
+        }
+        if storage.is_finality_rejected(&header_hash)? {
+            let fork_height = storage.deep_fork_refused()?.map(|r| r.fork_height).unwrap_or(0);
+            let finalized_height = storage
+                .tip()?
+                .map(|t| t.height.saturating_sub(crate::MAX_REORG_DEPTH))
+                .unwrap_or(0);
+            return Err(P2pError::Storage(
+                crate::storage::StorageError::BeyondFinality {
+                    hash: header_hash,
+                    fork_height,
+                    finalized_height,
+                },
+            ));
         }
         if storage.get_block_by_hash_direct(&header_hash)?.is_some() {
             let active = storage.active_height_of(&header_hash)?.is_some();
@@ -4622,5 +4659,103 @@ mod tests {
             19722,
             true,
         );
+    }
+
+    /// Child of `parent` paying `addr` (timestamp = parent + 1 s, EMA target from parent).
+    fn finality_child(parent: &Block, addr: &str, chain_id: [u8; 32]) -> Block {
+        let height = parent.header.height + 1;
+        let timestamp = parent.header.timestamp + 1;
+        let target = crate::pow::next_target(&parent.header.target, parent.header.timestamp, timestamp);
+        let coinbase = Transaction {
+            version: 1,
+            chain_id,
+            inputs: vec![],
+            outputs: vec![TxOutput {
+                value: block_subsidy(height),
+                address: addr.to_string(),
+                unlock_height: 0,
+            }],
+        };
+        let mut block = Block::new(1, height, parent.hash(), timestamp, target, 0, vec![coinbase]);
+        assert!(grind_nonce(&mut block.header, 0, 10_000_000), "devnet PoW is trivial");
+        block
+    }
+
+    /// Finality over a live P2P connection: a peer sends blocks of a branch forking more
+    /// than MAX_REORG_DEPTH below Alice's (recent) tip. They are refused, the peer is NOT
+    /// scored or disconnected, and a normal block sent afterwards on the same connection
+    /// is still applied.
+    #[test]
+    fn deep_fork_blocks_are_refused_without_scoring_the_peer() {
+        let pair = Pair::new();
+        let alice = &pair.alice;
+        let chain_id = alice.storage().chain_id().unwrap().unwrap();
+        let miner = &crate::node::devnet_founder_keypairs()[0].0;
+        let hidden = &crate::node::devnet_founder_keypairs()[1].0;
+
+        let genesis = alice.storage().get_block_by_height(0).unwrap().unwrap();
+        let mut main = vec![genesis];
+        for _ in 0..105 {
+            let b = finality_child(main.last().unwrap(), miner, chain_id);
+            alice.storage().apply_block_at(&b, b.header.timestamp).unwrap();
+            main.push(b);
+        }
+        let tip_ts = main.last().unwrap().header.timestamp;
+        alice.storage().set_clock_override(Some(tip_ts + 60));
+        assert_eq!(alice.storage().finalized_height().unwrap(), Some(5));
+
+        // Hidden branch from height 2 (would undo 103 blocks).
+        let mut rival = vec![finality_child(&main[2], hidden, chain_id)];
+        for _ in 0..4 {
+            let b = finality_child(rival.last().unwrap(), hidden, chain_id);
+            rival.push(b);
+        }
+        // Direct path: the error is a finality refusal, not an invalid block.
+        let err = P2pServer::start("127.0.0.1:0".parse().unwrap(), Arc::clone(alice), vec![])
+            .unwrap()
+            .accept_remote_block(&crate::node::BlockView::from_block(&rival[0]))
+            .unwrap_err();
+        assert!(err.is_finality_refusal(), "got {err:?}");
+
+        let alice_server = Arc::new(
+            P2pServer::start("127.0.0.1:19877".parse().unwrap(), Arc::clone(alice), vec![])
+                .expect("alice server"),
+        );
+        let acc = Arc::clone(&alice_server);
+        let h = thread::spawn(move || {
+            let _ = P2pServer::accept_loop(acc);
+        });
+        let mut conn =
+            TcpStream::connect("127.0.0.1:19877".parse::<SocketAddr>().unwrap()).expect("connect");
+        thread::sleep(Duration::from_millis(200));
+        let genesis_hash = hex::encode(main[0].hash());
+        complete_inbound_handshake(&mut conn, &hex::encode(chain_id), &genesis_hash);
+
+        for b in &rival {
+            send_raw(&mut conn, &P2pMessage::Block {
+                block: crate::node::BlockView::from_block(b),
+            });
+        }
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(alice.storage().tip_height().unwrap(), Some(105), "tip unchanged");
+        assert!(alice.storage().deep_fork_refused().unwrap().is_some());
+
+        // Same connection still works: the next main-chain block is applied.
+        let next = finality_child(main.last().unwrap(), miner, chain_id);
+        send_raw(&mut conn, &P2pMessage::Block {
+            block: crate::node::BlockView::from_block(&next),
+        });
+        let mut applied = false;
+        for _ in 0..20 {
+            thread::sleep(Duration::from_millis(100));
+            if alice.storage().tip_height().unwrap() == Some(106) {
+                applied = true;
+                break;
+            }
+        }
+        assert!(applied, "peer was not disconnected or scored for the refused blocks");
+        drop(conn);
+        alice_server.stop();
+        let _ = h.join();
     }
 }

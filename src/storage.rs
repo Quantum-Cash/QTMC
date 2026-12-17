@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use redb::{
@@ -19,7 +20,8 @@ use crate::pow::{
 use crate::{
     block_subsidy, chain_id_from_genesis_hash, compute_merkle_root, COINBASE_MATURITY,
     derive_address, GENESIS_CHAIN_ID, is_valid_address, validate_spend, Block, BlockHeader,
-    ConsensusError, MAX_BLOCK_BYTES, OutPoint, TxOutput, MAX_SUPPLY_UNITS,
+    ConsensusError, MAX_BLOCK_BYTES, OutPoint, TxOutput, MAX_SUPPLY_UNITS, FINALITY_TIP_MAX_AGE_SECS,
+    MAX_REORG_DEPTH,
 };
 
 const BLOCKS_BY_HEIGHT: TableDefinition<u64, &[u8]> = TableDefinition::new("blocks_by_height");
@@ -46,6 +48,15 @@ const UNCONNECTED_BLOCKS: TableDefinition<&[u8; 32], u64> =
 /// connect them. They are never selected as the best tip again, their descendants are
 /// rejected on arrival, and a peer re-sending one is told it is invalid.
 const INVALID_BLOCKS: TableDefinition<&[u8; 32], u64> = TableDefinition::new("invalid_blocks");
+
+/// Blocks (hash -> height) refused by finality: valid blocks on a branch that forks more
+/// than [`MAX_REORG_DEPTH`] blocks below the active tip. Their data and work are dropped and
+/// their children are refused, so a hidden chain can neither win fork choice nor fill the
+/// disk. Cleared by `--allow-deep-reorg` (see [`ChainStorage::clear_finality_rejections`]).
+const FINALITY_REJECTED: TableDefinition<&[u8; 32], u64> = TableDefinition::new("finality_rejected");
+
+/// JSON [`DeepForkRefusal`]: the most recent heavier branch refused by finality.
+const META_DEEP_FORK_REFUSED: &str = "deep_fork_refused";
 
 /// How many blocks below the active tip [`ChainStorage::repair_chain_state`] checks at
 /// startup for missing hash-index / work entries (far deeper than any realistic reorg).
@@ -88,6 +99,23 @@ pub struct UndoData {
     pub prev_tip: ChainTip,
     /// Cumulative total minted units immediately before this block was applied.
     pub prev_total_minted: u64,
+}
+
+/// The most recent branch refused by finality (kept for `get_network_health` and alerts).
+/// Either someone mined a long hidden chain, or THIS node was cut off from the network.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeepForkRefusal {
+    /// Height of the last block shared with our active chain.
+    pub fork_height: u64,
+    /// Blocks of our active chain the switch would have undone.
+    pub depth: u64,
+    /// Our active tip height when the branch was refused.
+    pub active_tip_height: u64,
+    /// Hex hash and height of the refused branch's tip (as far as we saw it).
+    pub branch_tip_hash: String,
+    pub branch_tip_height: u64,
+    /// Unix time the refusal was recorded.
+    pub seen_at: u64,
 }
 
 /// Result of activating the best chain: describes the blocks undone and applied.
@@ -138,6 +166,16 @@ pub enum StorageError {
     BlockNotFound([u8; 32]),
     #[error("block {} is known to be invalid", hex::encode(.0))]
     KnownInvalidBlock([u8; 32]),
+    #[error(
+        "block {} is on a branch forking at height {fork_height}, below the finalized height \
+         {finalized_height} (max reorg depth {MAX_REORG_DEPTH}); refused by finality",
+        hex::encode(.hash)
+    )]
+    BeyondFinality {
+        hash: [u8; 32],
+        fork_height: u64,
+        finalized_height: u64,
+    },
 }
 
 impl StorageError {
@@ -155,7 +193,15 @@ impl StorageError {
                 | StorageError::UnexpectedBlockHeight { .. }
                 | StorageError::PrevHashMismatch
                 | StorageError::BlockNotFound(_)
+                | StorageError::BeyondFinality { .. }
         )
+    }
+
+    /// `true` when a block was refused by finality (valid block, too-deep fork). Such a
+    /// block is never peer misbehaviour: the peer may simply be on the other side of a
+    /// network split.
+    pub fn is_finality_refusal(&self) -> bool {
+        matches!(self, StorageError::BeyondFinality { .. })
     }
 }
 
@@ -220,6 +266,10 @@ impl_from_redb!(
 pub struct ChainStorage {
     db: Database,
     chain_lock: Mutex<()>,
+    /// `--allow-deep-reorg`: finality is not enforced for this run (isolated-node recovery).
+    allow_deep_reorg: AtomicBool,
+    /// Test clock (unix seconds); 0 = use the wall clock.
+    clock_override: AtomicU64,
 }
 
 impl ChainStorage {
@@ -245,13 +295,165 @@ impl ChainStorage {
             let _ = write_txn.open_table(CHAIN_META)?;
             let _ = write_txn.open_table(UNCONNECTED_BLOCKS)?;
             let _ = write_txn.open_table(INVALID_BLOCKS)?;
+            let _ = write_txn.open_table(FINALITY_REJECTED)?;
         }
         write_txn.commit()?;
 
         Ok(Self {
             db,
             chain_lock: Mutex::new(()),
+            allow_deep_reorg: AtomicBool::new(false),
+            clock_override: AtomicU64::new(0),
         })
+    }
+
+    /// Disable (or re-enable) finality for this process: `--allow-deep-reorg`.
+    pub fn set_allow_deep_reorg(&self, allow: bool) {
+        self.allow_deep_reorg.store(allow, Ordering::SeqCst);
+    }
+
+    /// Pin the clock used by finality and health checks (tests only; `None` = wall clock).
+    #[doc(hidden)]
+    pub fn set_clock_override(&self, now_unix: Option<u64>) {
+        self.clock_override.store(now_unix.unwrap_or(0), Ordering::SeqCst);
+    }
+
+    /// Current unix time (wall clock unless a test pinned it).
+    pub fn now(&self) -> u64 {
+        match self.clock_override.load(Ordering::SeqCst) {
+            0 => unix_now(),
+            t => t,
+        }
+    }
+
+    /// Is finality enforced against the active tip `tip`? Only while the tip is recent
+    /// (timestamp within [`FINALITY_TIP_MAX_AGE_SECS`]) and `--allow-deep-reorg` is off.
+    fn finality_active_for(&self, tip: &ChainTip) -> Result<bool, StorageError> {
+        if self.allow_deep_reorg.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        let Some(block) = self.get_block_by_height(tip.height)? else {
+            return Ok(false);
+        };
+        Ok(block.header.timestamp.saturating_add(FINALITY_TIP_MAX_AGE_SECS) >= self.now())
+    }
+
+    /// Lowest height a reorg may still fork at (`tip - MAX_REORG_DEPTH`), or `None` when
+    /// finality is not enforced right now (no chain, stale tip, or `--allow-deep-reorg`).
+    pub fn finalized_height(&self) -> Result<Option<u64>, StorageError> {
+        let Some(tip) = self.tip()? else {
+            return Ok(None);
+        };
+        if !self.finality_active_for(&tip)? {
+            return Ok(None);
+        }
+        Ok(Some(tip.height.saturating_sub(MAX_REORG_DEPTH)))
+    }
+
+    /// `true` if `hash` was refused by finality (it or an ancestor forks too deep).
+    pub fn is_finality_rejected(&self, hash: &[u8; 32]) -> Result<bool, StorageError> {
+        let read_txn = self.db.begin_read()?;
+        let table = read_txn.open_table(FINALITY_REJECTED)?;
+        Ok(table.get(hash)?.is_some())
+    }
+
+    /// A [`StorageError::BeyondFinality`] for `hash`, using the latest recorded refusal
+    /// for the fork height (best effort).
+    fn finality_error(&self, hash: [u8; 32]) -> Result<StorageError, StorageError> {
+        let fork_height = self.deep_fork_refused()?.map(|r| r.fork_height).unwrap_or(0);
+        let finalized_height = self
+            .tip()?
+            .map(|t| t.height.saturating_sub(MAX_REORG_DEPTH))
+            .unwrap_or(0);
+        Ok(StorageError::BeyondFinality {
+            hash,
+            fork_height,
+            finalized_height,
+        })
+    }
+
+    /// The most recent branch refused by finality, if any.
+    pub fn deep_fork_refused(&self) -> Result<Option<DeepForkRefusal>, StorageError> {
+        let read_txn = self.db.begin_read()?;
+        let meta = read_txn.open_table(CHAIN_META)?;
+        match meta.get(META_DEEP_FORK_REFUSED)? {
+            Some(guard) => Ok(Some(serde_json::from_slice(guard.value())?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Forget every finality refusal (`--allow-deep-reorg` at startup), so the refused
+    /// branch can be fetched again and win fork choice if it is heavier.
+    pub fn clear_finality_rejections(&self) -> Result<usize, StorageError> {
+        let _guard = self.lock_chain();
+        let write_txn = self.db.begin_write()?;
+        let cleared;
+        {
+            let mut table = write_txn.open_table(FINALITY_REJECTED)?;
+            let hashes: Vec<[u8; 32]> = table
+                .iter()?
+                .map(|e| e.map(|(k, _)| *k.value()))
+                .collect::<Result<_, _>>()?;
+            for h in &hashes {
+                let _ = table.remove(h)?;
+            }
+            cleared = hashes.len();
+            let mut meta = write_txn.open_table(CHAIN_META)?;
+            let _ = meta.remove(META_DEEP_FORK_REFUSED)?;
+        }
+        write_txn.commit()?;
+        Ok(cleared)
+    }
+
+    /// Record `blocks` (hash, height) as refused by finality: drop their data and work
+    /// (never an active-chain block), remember them, recompute the best tip, and store
+    /// `refusal` (logged loudly once per distinct branch).
+    fn record_finality_rejection(
+        &self,
+        blocks: &[([u8; 32], u64)],
+        refusal: Option<DeepForkRefusal>,
+    ) -> Result<(), StorageError> {
+        let previous = self.deep_fork_refused()?;
+        let write_txn = self.db.begin_write()?;
+        {
+            let hash_idx = write_txn.open_table(BLOCK_HASH_TO_HEIGHT)?;
+            let mut block_work = write_txn.open_table(BLOCK_WORK)?;
+            let mut blocks_by_hash = write_txn.open_table(BLOCKS_BY_HASH)?;
+            let mut unconnected = write_txn.open_table(UNCONNECTED_BLOCKS)?;
+            let mut rejected = write_txn.open_table(FINALITY_REJECTED)?;
+            let mut meta = write_txn.open_table(CHAIN_META)?;
+            for (hash, height) in blocks {
+                if hash_idx.get(hash)?.is_some() {
+                    continue;
+                }
+                rejected.insert(hash, *height)?;
+                let _ = block_work.remove(hash)?;
+                let _ = blocks_by_hash.remove(hash)?;
+                let _ = unconnected.remove(hash)?;
+            }
+            if let Some(r) = &refusal {
+                let bytes = serde_json::to_vec(r)?;
+                meta.insert(META_DEEP_FORK_REFUSED, bytes.as_slice())?;
+            }
+            Self::recompute_best_tip(&mut block_work, &mut blocks_by_hash, &mut meta)?;
+        }
+        write_txn.commit()?;
+        if let Some(r) = refusal {
+            let repeat = previous.is_some_and(|p| {
+                p.fork_height == r.fork_height && r.seen_at.saturating_sub(p.seen_at) < 600
+            });
+            if !repeat {
+                eprintln!(
+                    "ERROR finality: refusing a reorg of {} block(s) (fork at height {}, our tip {}, \
+                     their branch tip {} at height {}); max reorg depth is {MAX_REORG_DEPTH}. \
+                     Either someone mined a hidden chain, or THIS node was cut off from the network. \
+                     Check https://api.qtmc.fyi/v1/tip: if the public tip is on the other chain, \
+                     restart this node once with --allow-deep-reorg (or resync on a fresh volume).",
+                    r.depth, r.fork_height, r.active_tip_height, r.branch_tip_hash, r.branch_tip_height
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Serialize chain-mutating operations. A poisoned lock is recovered: every write
@@ -968,6 +1170,15 @@ impl ChainStorage {
             self.mark_invalid(&[block_hash])?;
             return Err(StorageError::KnownInvalidBlock(block.header.prev_hash));
         }
+        // Never store a block refused by finality, or a child of one (cheap; no PoW
+        // check needed, nothing is stored).
+        if self.is_finality_rejected(&block_hash)? {
+            return Err(self.finality_error(block_hash)?);
+        }
+        if block.header.height > 0 && self.is_finality_rejected(&block.header.prev_hash)? {
+            self.record_finality_rejection(&[(block_hash, block.header.height)], None)?;
+            return Err(self.finality_error(block_hash)?);
+        }
         // Idempotent: a block already stored is left exactly as it is.
         if self.get_block_by_hash_direct(&block_hash)?.is_some() {
             return Ok(block_hash);
@@ -1034,6 +1245,35 @@ impl ChainStorage {
                     timestamp: block.header.timestamp,
                     median_time_past: mtp,
                 });
+            }
+
+            // 6. Finality pre-filter (after PoW, so a refusal costs the sender real work):
+            // a block whose parent is on our active chain more than MAX_REORG_DEPTH blocks
+            // below the tip starts a branch we would never switch to. Refuse it without
+            // storing it, and remember it so its children are refused cheaply too.
+            if let Some(tip) = self.tip()? {
+                if let Some(parent_height) = self.active_height_of(&block.header.prev_hash)? {
+                    let depth = tip.height.saturating_sub(parent_height);
+                    if depth > MAX_REORG_DEPTH && self.finality_active_for(&tip)? {
+                        let refusal = DeepForkRefusal {
+                            fork_height: parent_height,
+                            depth,
+                            active_tip_height: tip.height,
+                            branch_tip_hash: hex::encode(block_hash),
+                            branch_tip_height: block.header.height,
+                            seen_at: self.now(),
+                        };
+                        self.record_finality_rejection(
+                            &[(block_hash, block.header.height)],
+                            Some(refusal),
+                        )?;
+                        return Err(StorageError::BeyondFinality {
+                            hash: block_hash,
+                            fork_height: parent_height,
+                            finalized_height: tip.height.saturating_sub(MAX_REORG_DEPTH),
+                        });
+                    }
+                }
             }
         }
 
@@ -1442,6 +1682,14 @@ impl ChainStorage {
                 self.forget_unconnectable(&hashes)?;
                 Ok(err)
             }
+            ReorgError::BeyondFinality {
+                branch,
+                refusal,
+                err,
+            } => {
+                self.record_finality_rejection(&branch, Some(*refusal))?;
+                Ok(err)
+            }
             ReorgError::Other(err) => Ok(err),
         }
     }
@@ -1503,6 +1751,38 @@ impl ChainStorage {
                     break;
                 }
                 hash = block.header.prev_hash;
+            }
+        }
+
+        // Finality: never undo more than MAX_REORG_DEPTH blocks of a recent active chain.
+        // The branch is valid; it is refused (not marked invalid) so fork choice does not
+        // retry it on every block.
+        if let (Some(cur), Some(ancestor)) = (current.as_ref(), ancestor_height) {
+            let depth = cur.height.saturating_sub(ancestor);
+            if depth > MAX_REORG_DEPTH && self.finality_active_for(cur)? {
+                let len = new_path.len() as u64;
+                let branch: Vec<([u8; 32], u64)> = new_path
+                    .iter()
+                    .enumerate()
+                    .map(|(i, h)| (*h, ancestor + len - i as u64))
+                    .collect();
+                let refusal = DeepForkRefusal {
+                    fork_height: ancestor,
+                    depth,
+                    active_tip_height: cur.height,
+                    branch_tip_hash: hex::encode(new_tip_hash),
+                    branch_tip_height: ancestor + len,
+                    seen_at: self.now(),
+                };
+                return Err(ReorgError::BeyondFinality {
+                    branch,
+                    refusal: Box::new(refusal),
+                    err: StorageError::BeyondFinality {
+                        hash: *new_tip_hash,
+                        fork_height: ancestor,
+                        finalized_height: cur.height.saturating_sub(MAX_REORG_DEPTH),
+                    },
+                });
             }
         }
 
@@ -1635,7 +1915,9 @@ impl ChainStorage {
         }
         let activation = self.activate_best_chain_locked()?;
         let invalid = activation.invalid;
-        if invalid.is_some() && self.is_known_invalid(&hash)? {
+        if invalid.is_some()
+            && (self.is_known_invalid(&hash)? || self.is_finality_rejected(&hash)?)
+        {
             // The block we were just given (or its branch) is invalid.
             return Err(invalid.unwrap_or(StorageError::KnownInvalidBlock(hash)));
         }
@@ -1672,6 +1954,7 @@ impl ChainStorage {
             let mut block_work = write_txn.open_table(BLOCK_WORK)?;
             let mut unconnected = write_txn.open_table(UNCONNECTED_BLOCKS)?;
             let mut invalid = write_txn.open_table(INVALID_BLOCKS)?;
+            let mut finality_rejected = write_txn.open_table(FINALITY_REJECTED)?;
             let mut meta = write_txn.open_table(CHAIN_META)?;
 
             let Some(tip) = read_tip_from_meta(&meta)? else {
@@ -1704,7 +1987,8 @@ impl ChainStorage {
                 }
                 let flagged_invalid = invalid.remove(hash)?.is_some();
                 let flagged_unconnected = unconnected.remove(hash)?.is_some();
-                if flagged_invalid || flagged_unconnected {
+                let flagged_rejected = finality_rejected.remove(hash)?.is_some();
+                if flagged_invalid || flagged_unconnected || flagged_rejected {
                     report.cleared_flags.push(*hash);
                 }
                 if read_block_work(&block_work, hash)?.is_none() {
@@ -1765,6 +2049,12 @@ enum ReorgError {
     Invalid { bad: Vec<[u8; 32]>, err: StorageError },
     /// These side-chain blocks cannot connect (an ancestor is missing).
     Unconnectable { hashes: Vec<[u8; 32]>, err: StorageError },
+    /// Valid branch that forks more than MAX_REORG_DEPTH below a recent tip.
+    BeyondFinality {
+        branch: Vec<([u8; 32], u64)>,
+        refusal: Box<DeepForkRefusal>,
+        err: StorageError,
+    },
     /// Our own I/O or bookkeeping error: demote nothing.
     Other(StorageError),
 }
@@ -4228,5 +4518,243 @@ mod tests {
             storage.accept_block(&grandchild),
             Err(StorageError::KnownInvalidBlock(_))
         ));
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Finality (MAX_REORG_DEPTH = 100, network upgrade v0.1.4)
+    // ---------------------------------------------------------------------------------
+
+    /// Extend `parent` by `n` blocks (30 s apart) paying `addr`, feeding each through
+    /// `accept_block`. Returns the new blocks.
+    fn extend_chain(
+        storage: &ChainStorage,
+        parent: &Block,
+        n: u64,
+        addr: &str,
+        chain_id: [u8; 32],
+    ) -> Vec<Block> {
+        let mut out = Vec::new();
+        let mut prev = parent.clone();
+        for _ in 0..n {
+            let h = prev.header.height + 1;
+            let b = reorg_child(&prev, h, T0 + 30 * h, vec![coinbase_to(addr, block_subsidy(h), chain_id)]);
+            storage.accept_block(&b).expect("main-chain block accepted");
+            prev = b.clone();
+            out.push(b);
+        }
+        out
+    }
+
+    /// Build a rival branch on top of `fork` (same timestamps, so same per-block work as
+    /// the main chain), `n` blocks long, WITHOUT feeding it to storage.
+    fn rival_branch(fork: &Block, n: u64, chain_id: [u8; 32]) -> Vec<Block> {
+        let other = derive_address(b"hidden miner");
+        let mut out = Vec::new();
+        let mut prev = fork.clone();
+        for _ in 0..n {
+            let h = prev.header.height + 1;
+            let b = reorg_child(&prev, h, T0 + 30 * h, vec![coinbase_to(&other, block_subsidy(h), chain_id)]);
+            prev = b.clone();
+            out.push(b);
+        }
+        out
+    }
+
+    /// Genesis + 110 main-chain blocks (tip 110). Returns (all main blocks incl. genesis, chain_id).
+    fn finality_fixture(storage: &ChainStorage) -> (Vec<Block>, [u8; 32]) {
+        let addr = derive_address(b"miner");
+        let (genesis, chain_id) = simple_genesis(storage, &addr);
+        let mut main = vec![genesis.clone()];
+        main.extend(extend_chain(storage, &genesis, 110, &addr, chain_id));
+        assert_eq!(storage.tip_height().unwrap(), Some(110));
+        (main, chain_id)
+    }
+
+    /// Pin the clock `secs` after the active tip's timestamp.
+    fn pin_clock_after_tip(storage: &ChainStorage, secs: u64) {
+        let tip = storage.tip().unwrap().unwrap();
+        let ts = storage.get_block_by_height(tip.height).unwrap().unwrap().header.timestamp;
+        storage.set_clock_override(Some(ts + secs));
+    }
+
+    #[test]
+    fn finality_reorg_of_exactly_max_depth_is_accepted() {
+        let tmp = TempDb::new("finality_depth_100");
+        let storage = ChainStorage::open(&tmp.path).unwrap();
+        let (main, chain_id) = finality_fixture(&storage);
+        pin_clock_after_tip(&storage, 60);
+        assert_eq!(storage.finalized_height().unwrap(), Some(10));
+        // Fork at height 10: undoing 11..=110 is exactly 100 blocks.
+        let rival = rival_branch(&main[10], 101, chain_id);
+        let mut last = None;
+        for b in &rival {
+            last = Some(storage.accept_block(b).expect("within finality"));
+        }
+        let Some(BlockAcceptance::Stored { reorg: Some(reorg) }) = last else {
+            panic!("expected the last rival block to trigger the reorg, got {last:?}");
+        };
+        assert_eq!(reorg.undone_blocks.len(), 100);
+        assert_eq!(storage.tip().unwrap().unwrap().hash, rival.last().unwrap().hash());
+        assert!(storage.deep_fork_refused().unwrap().is_none());
+    }
+
+    #[test]
+    fn finality_fork_one_below_max_depth_is_refused_at_store() {
+        let tmp = TempDb::new("finality_depth_101_store");
+        let storage = ChainStorage::open(&tmp.path).unwrap();
+        let (main, chain_id) = finality_fixture(&storage);
+        // Boundary: tip exactly FINALITY_TIP_MAX_AGE_SECS old is still "recent".
+        pin_clock_after_tip(&storage, FINALITY_TIP_MAX_AGE_SECS);
+        let tip_before = storage.tip().unwrap().unwrap();
+        // Fork at height 9: would undo 101 blocks.
+        let rival = rival_branch(&main[9], 103, chain_id);
+        let err = storage.accept_block(&rival[0]).unwrap_err();
+        assert!(err.is_finality_refusal(), "got {err:?}");
+        assert!(!err.is_block_invalid(), "finality never marks blocks invalid");
+        assert!(storage.get_block_by_hash_direct(&rival[0].hash()).unwrap().is_none());
+        assert!(storage.is_finality_rejected(&rival[0].hash()).unwrap());
+        // Children are refused cheaply too, and the tip never moves.
+        for b in &rival[1..] {
+            let err = storage.accept_block(b).unwrap_err();
+            assert!(err.is_finality_refusal(), "got {err:?}");
+        }
+        assert_eq!(storage.tip().unwrap().unwrap(), tip_before);
+        assert_eq!(storage.get_best_tip().unwrap().unwrap().hash, tip_before.hash);
+        let r = storage.deep_fork_refused().unwrap().expect("refusal recorded");
+        assert_eq!((r.fork_height, r.depth, r.active_tip_height), (9, 101, 110));
+        assert!(!storage.is_known_invalid(&rival[0].hash()).unwrap());
+    }
+
+    #[test]
+    fn finality_refuses_reorg_when_stored_branch_becomes_heaviest_too_deep() {
+        let tmp = TempDb::new("finality_depth_101_reorg");
+        let storage = ChainStorage::open(&tmp.path).unwrap();
+        let (main, chain_id) = finality_fixture(&storage);
+        // While finality is off (tip looks stale), a rival from height 9 with equal work
+        // is stored on the side (ties keep the active tip).
+        pin_clock_after_tip(&storage, FINALITY_TIP_MAX_AGE_SECS + 1_000);
+        assert_eq!(storage.finalized_height().unwrap(), None);
+        let rival = rival_branch(&main[9], 102, chain_id); // heights 10..=111
+        for b in &rival[..101] {
+            assert_eq!(storage.accept_block(b).unwrap(), BlockAcceptance::Stored { reorg: None });
+        }
+        let tip_before = storage.tip().unwrap().unwrap();
+        // Finality comes back on; the next rival block makes the branch heavier.
+        pin_clock_after_tip(&storage, 60);
+        let err = storage.accept_block(&rival[101]).unwrap_err();
+        assert!(err.is_finality_refusal(), "got {err:?}");
+        assert_eq!(storage.tip().unwrap().unwrap(), tip_before);
+        assert_eq!(storage.get_best_tip().unwrap().unwrap().hash, tip_before.hash, "not retried");
+        assert!(storage.is_finality_rejected(&rival[101].hash()).unwrap());
+        assert!(storage.is_finality_rejected(&rival[0].hash()).unwrap());
+        assert!(storage.get_block_by_hash_direct(&rival[50].hash()).unwrap().is_none());
+        // Fork choice does not try again.
+        assert_eq!(storage.activate_best_chain().unwrap(), None);
+        let r = storage.deep_fork_refused().unwrap().unwrap();
+        assert_eq!((r.fork_height, r.depth, r.branch_tip_height), (9, 101, 111));
+        assert_tip_loadable(&storage);
+
+        // Recovery: --allow-deep-reorg (clear refusals + disable) and the branch is
+        // re-fetched from the fork point: the node switches to the heavier chain.
+        storage.set_allow_deep_reorg(true);
+        assert!(storage.clear_finality_rejections().unwrap() >= 102);
+        assert!(storage.deep_fork_refused().unwrap().is_none());
+        for b in &rival {
+            storage.accept_block(b).expect("accepted with --allow-deep-reorg");
+        }
+        assert_eq!(storage.tip().unwrap().unwrap().hash, rival[101].hash());
+        assert_tip_loadable(&storage);
+    }
+
+    #[test]
+    fn finality_is_off_for_a_stale_tip() {
+        let tmp = TempDb::new("finality_stale_tip");
+        let storage = ChainStorage::open(&tmp.path).unwrap();
+        let (main, chain_id) = finality_fixture(&storage);
+        pin_clock_after_tip(&storage, FINALITY_TIP_MAX_AGE_SECS + 1);
+        assert_eq!(storage.finalized_height().unwrap(), None);
+        let rival = rival_branch(&main[9], 102, chain_id);
+        for b in &rival {
+            storage.accept_block(b).expect("stale node follows the heaviest chain");
+        }
+        assert_eq!(storage.tip().unwrap().unwrap().hash, rival[101].hash());
+    }
+
+    #[test]
+    fn allow_deep_reorg_disables_finality() {
+        let tmp = TempDb::new("finality_allow_flag");
+        let storage = ChainStorage::open(&tmp.path).unwrap();
+        let (main, chain_id) = finality_fixture(&storage);
+        pin_clock_after_tip(&storage, 60);
+        storage.set_allow_deep_reorg(true);
+        assert_eq!(storage.finalized_height().unwrap(), None);
+        let rival = rival_branch(&main[0], 112, chain_id); // undoes all 110 blocks
+        for b in &rival {
+            storage.accept_block(b).expect("accepted");
+        }
+        assert_eq!(storage.tip().unwrap().unwrap().hash, rival[111].hash());
+    }
+
+    #[test]
+    fn finality_refusal_survives_restart_and_startup_fork_choice() {
+        let tmp = TempDb::new("finality_restart");
+        let refused;
+        {
+            let storage = ChainStorage::open(&tmp.path).unwrap();
+            let (main, chain_id) = finality_fixture(&storage);
+            pin_clock_after_tip(&storage, 60);
+            let rival = rival_branch(&main[5], 2, chain_id);
+            assert!(storage.accept_block(&rival[0]).unwrap_err().is_finality_refusal());
+            refused = rival;
+        }
+        let storage = ChainStorage::open(&tmp.path).unwrap();
+        pin_clock_after_tip(&storage, 60);
+        storage.repair_chain_state().unwrap();
+        assert_eq!(storage.activate_best_chain().unwrap(), None);
+        assert!(storage.accept_block(&refused[1]).unwrap_err().is_finality_refusal());
+        assert_eq!(storage.tip_height().unwrap(), Some(110));
+    }
+
+    #[test]
+    fn network_health_reports_finality_and_alerts() {
+        let base = std::env::temp_dir().join(format!(
+            "qtmc-node-health-{}-{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let rival;
+        {
+            let storage = ChainStorage::open(base.join("chain.redb")).unwrap();
+            let (main, chain_id) = finality_fixture(&storage);
+            rival = rival_branch(&main[5], 1, chain_id);
+        }
+        let node = crate::node::ChainNode::open(&base, crate::node::NetworkMode::Devnet).unwrap();
+        let storage = node.storage();
+        pin_clock_after_tip(storage, 60);
+        let h = node.get_network_health().unwrap();
+        assert_eq!(h.tip_height, 110);
+        assert!(h.finality_active);
+        assert_eq!(h.finalized_height, Some(10));
+        assert_eq!(h.max_reorg_depth, MAX_REORG_DEPTH);
+        assert_eq!(h.secs_since_last_block, 60);
+        assert_eq!(h.blocks_last_hour, 110, "all 110 blocks are 30 s apart, within the hour");
+        assert!(h.hashrate_1h_hps.is_some_and(|r| r > 0.0));
+        assert_eq!(h.top_miner_share, Some(1.0));
+        assert_eq!(h.alerts, vec!["majority_miner".to_string()]);
+        let info = node.get_chain_info().unwrap();
+        assert!(info.finality_active);
+        assert_eq!(info.finalized_height, Some(10));
+
+        // A deep fork is refused -> alert; a long silence -> no_block_10m.
+        assert!(node.storage().accept_block(&rival[0]).unwrap_err().is_finality_refusal());
+        pin_clock_after_tip(storage, 700);
+        let h = node.get_network_health().unwrap();
+        assert!(h.alerts.contains(&"deep_fork_refused".to_string()), "{:?}", h.alerts);
+        assert!(h.alerts.contains(&"no_block_10m".to_string()), "{:?}", h.alerts);
+        assert_eq!(h.deep_fork_refused.as_ref().map(|r| r.depth), Some(105));
+        drop(node);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -70,6 +70,19 @@ Use one or more as `--peer`. More seeds will be added here as the network grows.
 
 ### Upgrading
 
+**v0.1.4 (recommended for every node, especially miners).** Adds finality: a node never switches to
+a chain that would undo more than **100 blocks** (about 50 minutes) of its own chain. A miner who
+mines in secret and publishes a longer chain later can no longer rewrite more than the last 100
+blocks. This applies only while your node's tip is less than 2 hours old, so a node that is syncing,
+was offline or was stuck still follows the chain with the most work and catches up by itself. If your
+node was cut off from the network while it kept mining and now logs `ERROR finality: refusing a
+reorg`, compare its tip with `https://api.qtmc.fyi/v1/tip`. If the public network is on the other
+chain, restart your node **once** with `--allow-deep-reorg` (or resync on a fresh data directory),
+then restart it without the flag. For large payments, wait 100 confirmations. Also adds a read-only
+`get_network_health` RPC (tip age, blocks in the last hour, 1 h vs 24 h hashrate, top miner share,
+finality status), and `get_chain_info` now reports `finality_active` and `finalized_height`. No block,
+transaction or P2P message format changed: rebuild and restart on your existing data directory.
+
 **v0.1.3 (recommended for every node, especially miners).** Fixes two fork-handling bugs. (1) When
 two miners found a block at the same height at the same moment, a node that received both on
 different connections could corrupt its block index and stop accepting new blocks ("block not

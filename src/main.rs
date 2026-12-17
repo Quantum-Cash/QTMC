@@ -27,6 +27,7 @@ struct CliConfig {
     devnet: bool,
     mine_address: Option<String>,
     peers: Vec<PeerTarget>,
+    allow_deep_reorg: bool,
     show_help: bool,
 }
 
@@ -46,6 +47,7 @@ where
     let mut devnet = false;
     let mut mine_address: Option<String> = None;
     let mut peers: Vec<PeerTarget> = Vec::new();
+    let mut allow_deep_reorg = false;
     let mut show_help = false;
 
     let mut iter = args.into_iter();
@@ -135,6 +137,9 @@ where
                 };
                 peers.push(target);
             }
+            "--allow-deep-reorg" => {
+                allow_deep_reorg = true;
+            }
             "--help" | "-h" => {
                 show_help = true;
             }
@@ -157,6 +162,7 @@ where
         devnet,
         mine_address,
         peers,
+        allow_deep_reorg,
         show_help,
     })
 }
@@ -179,6 +185,9 @@ OPTIONS:
     --devnet                       Use 10 deterministic test founder addresses (devnet only)
     --mine <ADDRESS>               Mine blocks in the background (SHA3-256 PoW); rewards go to ADDRESS
     --peer <host:port>             Outbound peer (IP or DNS name), repeatable
+    --allow-deep-reorg             Recovery only, for ONE run: ignore finality (max reorg depth
+                                   100 blocks) so a node that was cut off from the network can
+                                   switch back to the heavier public chain. Never leave it on.
     -h, --help                     Print help information"
     );
 }
@@ -236,7 +245,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // blocks submission. No circular Arc: ChainNode holds only a Sender; P2pServer
     // holds Arc<ChainNode> but not the Sender.
     let (relay_tx, relay_rx) = mpsc::channel();
-    let node = Arc::new(ChainNode::open(&config.data_dir, network)?.with_relay_tx(relay_tx));
+    let node = Arc::new(ChainNode::open_with_options(&config.data_dir, network, config.allow_deep_reorg)?.with_relay_tx(relay_tx));
 
     // On mainnet, refuse to start if an existing data dir's Block 0 differs from
     // MAINNET_GENESIS_HASH.

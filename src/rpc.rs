@@ -317,6 +317,10 @@ fn dispatch_method(
             let stats = node.get_miner_stats(blocks).map_err(map_node_err)?;
             to_value(stats)
         }
+        "get_network_health" => {
+            let health = node.get_network_health().map_err(map_node_err)?;
+            to_value(health)
+        }
         "get_chain_info" => {
             let info = node.get_chain_info().map_err(map_node_err)?;
             to_value(info)

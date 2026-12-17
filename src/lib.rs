@@ -40,6 +40,16 @@ pub const FOUNDER_MONTHLY_TRANCHE_UNITS: u64 =
 /// (spendable once `current_height >= created_height + COINBASE_MATURITY`).
 pub const COINBASE_MATURITY: u64 = 100;
 
+/// Finality (fork-choice rule, coordinated network upgrade 2026-12-17): a node never switches to a branch
+/// whose fork point is more than `MAX_REORG_DEPTH` blocks below its active tip, i.e. it never
+/// undoes more than 100 blocks (~50 min at 30 s blocks). Block validity is unchanged.
+pub const MAX_REORG_DEPTH: u64 = 100;
+
+/// Finality is enforced only while the node's active tip is at most this old (2 h). A node
+/// whose tip is older (fresh sync, long downtime, stuck node) follows the heaviest chain, as
+/// before, so it can catch up and heal by itself.
+pub const FINALITY_TIP_MAX_AGE_SECS: u64 = 7_200;
+
 /// Minimum relay fee: 1 base unit per serialized byte of the transaction.
 /// This is a **policy** limit (not consensus): `submit_tx` rejects transactions
 /// below it with a clear error, but `apply_block_at` still accepts zero-fee
