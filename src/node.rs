@@ -599,6 +599,7 @@ impl ChainNode {
     pub fn open(data_dir: impl AsRef<Path>, network: NetworkMode) -> Result<Self, NodeError> {
         let db_path = data_dir.as_ref().join("chain.redb");
         let storage = ChainStorage::open(db_path)?;
+        Self::check_and_repair_store(&storage)?;
         Ok(Self {
             storage,
             network,
@@ -612,6 +613,43 @@ impl ChainNode {
             supply_stats_cache: Mutex::new(None),
             miner_stats_cache: Mutex::new(None),
         })
+    }
+
+    /// Startup check: make sure the active tip and the recent active chain are fully
+    /// indexed (repairing the damage left by the pre-fix block-race bug), then run fork
+    /// choice once so a node that was stuck behind a heavier branch switches to it.
+    /// A store whose active chain cannot be read at all is refused with a clear error.
+    fn check_and_repair_store(storage: &ChainStorage) -> Result<(), NodeError> {
+        let report = storage.repair_chain_state().map_err(|e| {
+            eprintln!(
+                "storage: startup check failed ({e}); the chain database is damaged. \
+                 Resync this node on a fresh data volume (keep the old one as a backup)."
+            );
+            NodeError::Storage(e)
+        })?;
+        if !report.is_empty() {
+            eprintln!(
+                "storage: startup repair: restored {} block index entr(ies), {} work entr(ies), \
+                 cleared {} wrong flag(s), best tip recomputed: {}",
+                report.restored_blocks.len(),
+                report.restored_work.len(),
+                report.cleared_flags.len(),
+                report.best_tip_recomputed
+            );
+        }
+        match storage.activate_best_chain() {
+            Ok(Some(reorg)) => eprintln!(
+                "storage: startup fork choice switched to the heavier chain: tip {} at height {} \
+                 ({} block(s) undone, {} applied)",
+                reorg.new_tip.as_ref().map(|t| hex::encode(t.hash)).unwrap_or_default(),
+                reorg.new_tip.as_ref().map(|t| t.height).unwrap_or(0),
+                reorg.undone_blocks.len(),
+                reorg.applied_blocks.len()
+            ),
+            Ok(None) => {}
+            Err(e) => eprintln!("storage: startup fork choice rejected a candidate: {e}"),
+        }
+        Ok(())
     }
 
     /// Test-only constructor with custom mempool and block limits (production keeps
@@ -1546,7 +1584,7 @@ impl ChainNode {
     pub fn accept_p2p_block(
         &self,
         block: &Block,
-    ) -> Result<Option<ChainReorg>, NodeError> {
+    ) -> Result<crate::storage::BlockAcceptance, NodeError> {
         // Mainnet guard: Block 0 from a peer must equal MAINNET_GENESIS_HASH, even
         // with the embedded genesis present. Prevents chain-split or bogus genesis.
         if self.network == NetworkMode::Mainnet && block.header.height == 0
@@ -1558,12 +1596,17 @@ impl ChainNode {
                 hex::encode(MAINNET_GENESIS_HASH)
             )));
         }
-        self.storage().store_unvalidated_block(block)?;
-        let reorg = self.storage().activate_best_chain()?;
-        if let Some(ref reorg) = reorg {
+        // Store + fork choice run as one step under the storage chain lock, so a
+        // second peer thread (or the miner) cannot interleave with this one.
+        let acceptance = self.storage().accept_block(block)?;
+        let reorg = match &acceptance {
+            crate::storage::BlockAcceptance::AlreadyKnown { reorg }
+            | crate::storage::BlockAcceptance::Stored { reorg } => reorg,
+        };
+        if let Some(reorg) = reorg {
             self.reconcile_mempool_after_reorg(reorg)?;
         }
-        Ok(reorg)
+        Ok(acceptance)
     }
 
     /// Reconcile the in-memory mempool across a reorg:

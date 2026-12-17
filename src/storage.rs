@@ -2,8 +2,11 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
 
-use redb::{Database, MultimapTableDefinition, ReadableTable, Table, TableDefinition};
+use redb::{
+    Database, MultimapTableDefinition, ReadableTable, Table, TableDefinition, WriteTransaction,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -38,6 +41,15 @@ const MAX_UNCONNECTED_BLOCKS: usize = 10_000;
 /// are not (yet) on the best chain. Used to enforce `MAX_UNCONNECTED_BLOCKS`.
 const UNCONNECTED_BLOCKS: TableDefinition<&[u8; 32], u64> =
     TableDefinition::new("unconnected_blocks");
+
+/// Blocks (hash -> height) that failed full consensus validation when a reorg tried to
+/// connect them. They are never selected as the best tip again, their descendants are
+/// rejected on arrival, and a peer re-sending one is told it is invalid.
+const INVALID_BLOCKS: TableDefinition<&[u8; 32], u64> = TableDefinition::new("invalid_blocks");
+
+/// How many blocks below the active tip [`ChainStorage::repair_chain_state`] checks at
+/// startup for missing hash-index / work entries (far deeper than any realistic reorg).
+pub const STARTUP_INDEX_CHECK_DEPTH: u64 = 2_000;
 
 const META_TIP_HEIGHT: &str = "tip_height";
 const META_TIP_HASH: &str = "tip_hash";
@@ -124,6 +136,60 @@ pub enum StorageError {
     MissingUtxo(OutPoint),
     #[error("block not found: {0:?}")]
     BlockNotFound([u8; 32]),
+    #[error("block {} is known to be invalid", hex::encode(.0))]
+    KnownInvalidBlock([u8; 32]),
+}
+
+impl StorageError {
+    /// `true` when the error means the block itself breaks a consensus rule (so it, and
+    /// every descendant, may be marked invalid). `false` for errors that describe our
+    /// own state (I/O, database, missing data, a tip that moved under us): those must
+    /// never cause a block to be marked invalid or deleted.
+    pub fn is_block_invalid(&self) -> bool {
+        !matches!(
+            self,
+            StorageError::Redb(_)
+                | StorageError::Serialization(_)
+                | StorageError::Io(_)
+                | StorageError::CorruptedMetadata(_)
+                | StorageError::UnexpectedBlockHeight { .. }
+                | StorageError::PrevHashMismatch
+                | StorageError::BlockNotFound(_)
+        )
+    }
+}
+
+/// Outcome of [`ChainStorage::accept_block`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlockAcceptance {
+    /// The block was already stored; nothing new was written. `reorg` is set only if
+    /// re-running fork choice switched the active chain.
+    AlreadyKnown { reorg: Option<ChainReorg> },
+    /// The block was newly stored. `reorg` describes the active-chain change it caused
+    /// (`None` when it is a side-chain block with no more work than the active tip).
+    Stored { reorg: Option<ChainReorg> },
+}
+
+/// What [`ChainStorage::repair_chain_state`] fixed at startup.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RepairReport {
+    /// Active-chain blocks whose `blocks_by_hash` entry was missing and was restored.
+    pub restored_blocks: Vec<[u8; 32]>,
+    /// Active-chain blocks whose cumulative-work entry was missing and was recomputed.
+    pub restored_work: Vec<[u8; 32]>,
+    /// Active-chain blocks that were wrongly listed as invalid or unconnected.
+    pub cleared_flags: Vec<[u8; 32]>,
+    /// `true` if the best-tip metadata was recomputed.
+    pub best_tip_recomputed: bool,
+}
+
+impl RepairReport {
+    pub fn is_empty(&self) -> bool {
+        self.restored_blocks.is_empty()
+            && self.restored_work.is_empty()
+            && self.cleared_flags.is_empty()
+            && !self.best_tip_recomputed
+    }
 }
 
 macro_rules! impl_from_redb {
@@ -147,8 +213,13 @@ impl_from_redb!(
 );
 
 /// Persistent ACID blockchain storage backed by `redb`.
+///
+/// Every operation that changes chain state (apply, rollback, store, reorg, fork choice)
+/// holds `chain_lock` for its whole check-then-write sequence, so two peer threads (or a
+/// peer thread and the miner) can never interleave and leave the store half-updated.
 pub struct ChainStorage {
     db: Database,
+    chain_lock: Mutex<()>,
 }
 
 impl ChainStorage {
@@ -173,10 +244,20 @@ impl ChainStorage {
             let _ = write_txn.open_table(BLOCK_WORK)?;
             let _ = write_txn.open_table(CHAIN_META)?;
             let _ = write_txn.open_table(UNCONNECTED_BLOCKS)?;
+            let _ = write_txn.open_table(INVALID_BLOCKS)?;
         }
         write_txn.commit()?;
 
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            chain_lock: Mutex::new(()),
+        })
+    }
+
+    /// Serialize chain-mutating operations. A poisoned lock is recovered: every write
+    /// is a single redb transaction, so a panic cannot leave partial state behind.
+    fn lock_chain(&self) -> MutexGuard<'_, ()> {
+        self.chain_lock.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Return the current chain tip (`height` and `hash`), or `None` if no blocks are stored.
@@ -338,6 +419,20 @@ impl ChainStorage {
     /// Same as [`apply_block`](Self::apply_block) with an explicit validator clock
     /// (`now_unix`, seconds) so timestamp bounds are deterministic under test.
     pub fn apply_block_at(&self, block: &Block, now_unix: u64) -> Result<(), StorageError> {
+        let _guard = self.lock_chain();
+        let write_txn = self.db.begin_write()?;
+        Self::apply_block_in_txn(&write_txn, block, now_unix)?;
+        write_txn.commit()?;
+        Ok(())
+    }
+
+    /// Validate and apply `block` on top of the tip as seen inside `write_txn`. Commits
+    /// nothing: the caller commits (or drops the transaction to discard everything).
+    fn apply_block_in_txn(
+        write_txn: &WriteTransaction,
+        block: &Block,
+        now_unix: u64,
+    ) -> Result<(), StorageError> {
         if block.transactions.is_empty() {
             return Err(StorageError::EmptyBlock);
         }
@@ -388,7 +483,6 @@ impl ChainStorage {
                 .ok_or(ConsensusError::Overflow)?;
         }
 
-        let write_txn = self.db.begin_write()?;
         {
             let mut blocks = write_txn.open_table(BLOCKS_BY_HEIGHT)?;
             let mut blocks_by_hash = write_txn.open_table(BLOCKS_BY_HASH)?;
@@ -743,8 +837,12 @@ impl ChainStorage {
             meta.insert(META_TIP_HEIGHT, block.header.height.to_le_bytes().as_slice())?;
             meta.insert(META_TIP_HASH, block_hash.as_slice())?;
             meta.insert(META_TOTAL_MINTED, new_total_minted.to_le_bytes().as_slice())?;
+
+            // The block is now on the active chain: it no longer counts as a side-chain
+            // block for the disk-fill cap.
+            let mut unconnected = write_txn.open_table(UNCONNECTED_BLOCKS)?;
+            let _ = unconnected.remove(&block_hash)?;
         }
-        write_txn.commit()?;
 
         Ok(())
     }
@@ -853,7 +951,27 @@ impl ChainStorage {
     /// After writing, enforces the side-chain block cap: prunes the oldest unconnected
     /// blocks beyond `MAX_UNCONNECTED_BLOCKS` to prevent disk-fill attacks.
     pub fn store_unvalidated_block(&self, block: &Block) -> Result<[u8; 32], StorageError> {
+        let _guard = self.lock_chain();
+        self.store_unvalidated_block_locked(block)
+    }
+
+    /// Body of [`store_unvalidated_block`](Self::store_unvalidated_block); the caller holds
+    /// `chain_lock`.
+    fn store_unvalidated_block_locked(&self, block: &Block) -> Result<[u8; 32], StorageError> {
         let block_hash = block.hash();
+
+        // Never store a block already found invalid, or a child of one.
+        if self.is_known_invalid(&block_hash)? {
+            return Err(StorageError::KnownInvalidBlock(block_hash));
+        }
+        if block.header.height > 0 && self.is_known_invalid(&block.header.prev_hash)? {
+            self.mark_invalid(&[block_hash])?;
+            return Err(StorageError::KnownInvalidBlock(block.header.prev_hash));
+        }
+        // Idempotent: a block already stored is left exactly as it is.
+        if self.get_block_by_hash_direct(&block_hash)?.is_some() {
+            return Ok(block_hash);
+        }
 
         // Bug 1 fix: reject empty blocks before any indexing (panics on transactions[0]).
         if block.transactions.is_empty() {
@@ -1020,15 +1138,15 @@ impl ChainStorage {
             }
 
             // Build the set of block hashes on the current best chain (never prune these).
-            let best_tip = self.get_best_tip()?;
+            let best_tip = self.best_tip_hash()?;
             let mut best_chain_hashes: HashSet<[u8; 32]> = HashSet::new();
-            if let Some(tip) = &best_tip {
-                let mut hash = tip.hash;
+            if let Some(best_hash) = best_tip {
+                let mut hash = best_hash;
                 loop {
                     best_chain_hashes.insert(hash);
-                    let block = blocks_by_hash.get(&hash)?.ok_or_else(|| {
-                        StorageError::CorruptedMetadata("blocks_by_hash")
-                    })?;
+                    let Some(block) = blocks_by_hash.get(&hash)? else {
+                        break;
+                    };
                     let block: Block = serde_json::from_slice(block.value())?;
                     if block.header.height == 0 {
                         break;
@@ -1053,12 +1171,15 @@ impl ChainStorage {
                 let mut unconnected = write_txn.open_table(UNCONNECTED_BLOCKS)?;
                 let mut blocks_by_hash = write_txn.open_table(BLOCKS_BY_HASH)?;
                 let mut block_work = write_txn.open_table(BLOCK_WORK)?;
+                let hash_idx = write_txn.open_table(BLOCK_HASH_TO_HEIGHT)?;
                 let mut removed = 0usize;
                 for (hash, _height) in entries.into_iter() {
                     if removed >= to_remove {
                         break;
                     }
-                    if best_chain_hashes.contains(&hash) {
+                    // Never prune the best chain or the ACTIVE chain: deleting an active
+                    // block's data leaves the node unable to load its own tip.
+                    if best_chain_hashes.contains(&hash) || hash_idx.get(&hash)?.is_some() {
                         continue;
                     }
                     let _ = unconnected.remove(&hash)?;
@@ -1075,87 +1196,150 @@ impl ChainStorage {
     /// Roll back the current tip block, restoring the UTXO set, address index, and chain
     /// metadata to the state before that block was applied. The block must be the current tip.
     pub fn rollback_block(&self, block_hash: &[u8; 32]) -> Result<(), StorageError> {
+        let _guard = self.lock_chain();
         let write_txn = self.db.begin_write()?;
-        {
-            let mut meta = write_txn.open_table(CHAIN_META)?;
-            let mut utxos = write_txn.open_table(UTXOS)?;
-            let mut addr_utxos = write_txn.open_multimap_table(ADDRESS_UTXOS)?;
-            let mut blocks = write_txn.open_table(BLOCKS_BY_HEIGHT)?;
-            let mut hash_idx = write_txn.open_table(BLOCK_HASH_TO_HEIGHT)?;
-            let block_undo = write_txn.open_table(BLOCK_UNDO)?;
-
-            // The block being rolled back must be the current tip.
-            let current_tip = read_tip_from_meta(&meta)?;
-            let Some(tip) = current_tip else {
-                return Err(StorageError::BlockNotFound(*block_hash));
-            };
-            if tip.hash != *block_hash {
-                return Err(StorageError::BlockNotFound(*block_hash));
-            }
-
-            // Remove height-index entries for the rolled-back block so
-            // get_block_by_height / block_hash_to_height no longer resolve it.
-            blocks.remove(tip.height)?;
-            hash_idx.remove(block_hash)?;
-
-            // Load undo data for this block.
-            let undo_guard = block_undo
-                .get(block_hash)?
-                .ok_or_else(|| StorageError::BlockNotFound(*block_hash))?;
-            let undo: UndoData = serde_json::from_slice(undo_guard.value())?;
-
-            // Restore spent UTXOs (put them back into utxos + address_utxos).
-            for (outpoint, output) in &undo.spent_utxos {
-                let key = outpoint.to_bytes();
-                let encoded = serde_json::to_vec(output)?;
-                utxos.insert(&key, encoded.as_slice())?;
-                addr_utxos.insert(output.address.as_str(), &key)?;
-            }
-
-            // Remove outpoints added by this block (from utxos + address_utxos).
-            // Read the output into an owned value first so the immutable borrow is dropped
-            // before the mutable remove.
-            for outpoint in &undo.added_outpoints {
-                let key = outpoint.to_bytes();
-                let output: Option<TxOutput> = match utxos.get(&key)? {
-                    Some(guard) => Some(serde_json::from_slice(guard.value())?),
-                    None => None,
-                };
-                utxos.remove(&key)?;
-                if let Some(output) = output {
-                    addr_utxos.remove(output.address.as_str(), &key)?;
-                }
-            }
-
-            // Revert chain metadata to the pre-block state.
-            meta.insert(
-                META_TIP_HEIGHT,
-                undo.prev_tip.height.to_le_bytes().as_slice(),
-            )?;
-            meta.insert(META_TIP_HASH, undo.prev_tip.hash.as_slice())?;
-            meta.insert(
-                META_TOTAL_MINTED,
-                undo.prev_total_minted.to_le_bytes().as_slice(),
-            )?;
-        }
+        Self::rollback_block_in_txn(&write_txn, block_hash)?;
         write_txn.commit()?;
-
         Ok(())
     }
 
-    /// Remove `block_hash` from the cumulative-work index so it can never again be
-    /// selected as the best-chain tip, then recompute the best tip from the remaining
-    /// valid blocks. Used when a candidate stored via `store_unvalidated_block` fails
-    /// consensus validation during a reorg, so `META_BEST_TIP_HASH` /
-    /// `META_BEST_TIP_WORK` never point at an invalid block.
-    fn demote_best_tip_candidate(&self, block_hash: &[u8; 32]) -> Result<(), StorageError> {
+    /// Roll back the tip as seen inside `write_txn`. Commits nothing. The block's data,
+    /// work and undo entries stay in the store (it becomes a side-chain block), so a
+    /// later reorg can re-apply it.
+    fn rollback_block_in_txn(
+        write_txn: &WriteTransaction,
+        block_hash: &[u8; 32],
+    ) -> Result<(), StorageError> {
+        let mut meta = write_txn.open_table(CHAIN_META)?;
+        let mut utxos = write_txn.open_table(UTXOS)?;
+        let mut addr_utxos = write_txn.open_multimap_table(ADDRESS_UTXOS)?;
+        let mut blocks = write_txn.open_table(BLOCKS_BY_HEIGHT)?;
+        let mut hash_idx = write_txn.open_table(BLOCK_HASH_TO_HEIGHT)?;
+        let block_undo = write_txn.open_table(BLOCK_UNDO)?;
+        let mut unconnected = write_txn.open_table(UNCONNECTED_BLOCKS)?;
+
+        // The block being rolled back must be the current tip.
+        let current_tip = read_tip_from_meta(&meta)?;
+        let Some(tip) = current_tip else {
+            return Err(StorageError::BlockNotFound(*block_hash));
+        };
+        if tip.hash != *block_hash {
+            return Err(StorageError::BlockNotFound(*block_hash));
+        }
+
+        // Load undo data for this block before touching anything.
+        let undo: UndoData = {
+            let undo_guard = block_undo
+                .get(block_hash)?
+                .ok_or_else(|| StorageError::BlockNotFound(*block_hash))?;
+            serde_json::from_slice(undo_guard.value())?
+        };
+
+        // Remove height-index entries for the rolled-back block so
+        // get_block_by_height / block_hash_to_height no longer resolve it.
+        blocks.remove(tip.height)?;
+        hash_idx.remove(block_hash)?;
+        // It is a side-chain block now: count it toward the disk-fill cap.
+        unconnected.insert(block_hash, tip.height)?;
+
+        // Restore spent UTXOs (put them back into utxos + address_utxos).
+        for (outpoint, output) in &undo.spent_utxos {
+            let key = outpoint.to_bytes();
+            let encoded = serde_json::to_vec(output)?;
+            utxos.insert(&key, encoded.as_slice())?;
+            addr_utxos.insert(output.address.as_str(), &key)?;
+        }
+
+        // Remove outpoints added by this block (from utxos + address_utxos).
+        // Read the output into an owned value first so the immutable borrow is dropped
+        // before the mutable remove.
+        for outpoint in &undo.added_outpoints {
+            let key = outpoint.to_bytes();
+            let output: Option<TxOutput> = match utxos.get(&key)? {
+                Some(guard) => Some(serde_json::from_slice(guard.value())?),
+                None => None,
+            };
+            utxos.remove(&key)?;
+            if let Some(output) = output {
+                addr_utxos.remove(output.address.as_str(), &key)?;
+            }
+        }
+
+        // Revert chain metadata to the pre-block state.
+        meta.insert(
+            META_TIP_HEIGHT,
+            undo.prev_tip.height.to_le_bytes().as_slice(),
+        )?;
+        meta.insert(META_TIP_HASH, undo.prev_tip.hash.as_slice())?;
+        meta.insert(
+            META_TOTAL_MINTED,
+            undo.prev_total_minted.to_le_bytes().as_slice(),
+        )?;
+        Ok(())
+    }
+
+    /// `true` if `hash` was marked invalid by a failed reorg.
+    pub fn is_known_invalid(&self, hash: &[u8; 32]) -> Result<bool, StorageError> {
+        let read_txn = self.db.begin_read()?;
+        let invalid = read_txn.open_table(INVALID_BLOCKS)?;
+        Ok(invalid.get(hash)?.is_some())
+    }
+
+    /// Mark `hashes` (a block that failed consensus validation and its descendants)
+    /// invalid: drop their data and work so they can never be chosen as the best tip,
+    /// remember them in `INVALID_BLOCKS`, then recompute the best tip. A block on the
+    /// active chain is never touched: that would leave the active tip unloadable, which
+    /// would make the node stall on every later block.
+    fn mark_invalid(&self, hashes: &[[u8; 32]]) -> Result<(), StorageError> {
         let write_txn = self.db.begin_write()?;
         {
+            let hash_idx = write_txn.open_table(BLOCK_HASH_TO_HEIGHT)?;
             let mut block_work = write_txn.open_table(BLOCK_WORK)?;
             let mut blocks_by_hash = write_txn.open_table(BLOCKS_BY_HASH)?;
+            let mut unconnected = write_txn.open_table(UNCONNECTED_BLOCKS)?;
+            let mut invalid = write_txn.open_table(INVALID_BLOCKS)?;
             let mut meta = write_txn.open_table(CHAIN_META)?;
-            let _ = block_work.remove(block_hash)?;
-            let _ = blocks_by_hash.remove(block_hash)?;
+            for hash in hashes {
+                if hash_idx.get(hash)?.is_some() {
+                    continue;
+                }
+                let height = match blocks_by_hash.get(hash)? {
+                    Some(guard) => {
+                        let block: Block = serde_json::from_slice(guard.value())?;
+                        block.header.height
+                    }
+                    None => 0,
+                };
+                invalid.insert(hash, height)?;
+                let _ = block_work.remove(hash)?;
+                let _ = blocks_by_hash.remove(hash)?;
+                let _ = unconnected.remove(hash)?;
+            }
+            Self::recompute_best_tip(&mut block_work, &mut blocks_by_hash, &mut meta)?;
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+
+    /// Forget `hashes` (side-chain blocks whose ancestry is no longer in the store, e.g.
+    /// pruned by the disk-fill cap): remove their data and work without marking them
+    /// invalid, so they can be accepted again once their ancestors arrive.
+    fn forget_unconnectable(&self, hashes: &[[u8; 32]]) -> Result<(), StorageError> {
+        let write_txn = self.db.begin_write()?;
+        {
+            let hash_idx = write_txn.open_table(BLOCK_HASH_TO_HEIGHT)?;
+            let mut block_work = write_txn.open_table(BLOCK_WORK)?;
+            let mut blocks_by_hash = write_txn.open_table(BLOCKS_BY_HASH)?;
+            let mut unconnected = write_txn.open_table(UNCONNECTED_BLOCKS)?;
+            let mut meta = write_txn.open_table(CHAIN_META)?;
+            for hash in hashes {
+                if hash_idx.get(hash)?.is_some() {
+                    continue;
+                }
+                let _ = block_work.remove(hash)?;
+                let _ = blocks_by_hash.remove(hash)?;
+                let _ = unconnected.remove(hash)?;
+            }
             Self::recompute_best_tip(&mut block_work, &mut blocks_by_hash, &mut meta)?;
         }
         write_txn.commit()?;
@@ -1166,6 +1350,9 @@ impl ChainStorage {
     /// cumulative-work entries, considering only entries whose block data still
     /// exists (i.e. valid blocks). Clears the best-tip meta when no valid block
     /// remains.
+    ///
+    /// Ties keep the active tip (first-seen rule): a side block with exactly the same
+    /// work never displaces the block the node already has active.
     fn recompute_best_tip(
         block_work: &mut Table<'_, &[u8; 32], &[u8]>,
         blocks_by_hash: &mut Table<'_, &[u8; 32], &[u8]>,
@@ -1173,6 +1360,14 @@ impl ChainStorage {
     ) -> Result<(), StorageError> {
         let mut best_work: u128 = 0;
         let mut best_hash: Option<[u8; 32]> = None;
+        if let Some(active) = read_tip_from_meta(meta)? {
+            if blocks_by_hash.get(&active.hash)?.is_some() {
+                if let Some(work) = read_block_work(block_work, &active.hash)? {
+                    best_work = work;
+                    best_hash = Some(active.hash);
+                }
+            }
+        }
         for entry in block_work.iter()? {
             let (hash_guard, work_guard) = entry?;
             let hash = *hash_guard.value();
@@ -1203,135 +1398,167 @@ impl ChainStorage {
         Ok(())
     }
 
+    /// Best-tip hash from metadata only (no block load).
+    fn best_tip_hash(&self) -> Result<Option<[u8; 32]>, StorageError> {
+        let read_txn = self.db.begin_read()?;
+        let meta = read_txn.open_table(CHAIN_META)?;
+        let Some(guard) = meta.get(META_BEST_TIP_HASH)? else {
+            return Ok(None);
+        };
+        let hash: [u8; 32] = guard
+            .value()
+            .try_into()
+            .map_err(|_| StorageError::CorruptedMetadata(META_BEST_TIP_HASH))?;
+        Ok(Some(hash))
+    }
+
     /// Reorganize the chain to `new_tip_hash`: roll back blocks from the current tip down to
     /// (but not including) the common ancestor, then apply blocks from the common ancestor
     /// down to `new_tip_hash`. Returns a `ChainReorg` describing the change, or `Ok(None)` if
     /// `new_tip_hash` is already the current tip.
     ///
-    /// All changes are atomic within a single redb write transaction per rolled-back/applied
-    /// block, so a crash mid-reorg leaves either the old tip or a fully-applied new tip — never
-    /// a half-applied branch.
+    /// The whole reorg (every rollback and every apply) runs in ONE redb write transaction:
+    /// if any block on the new branch fails validation, nothing is committed and the node
+    /// stays exactly on its old tip. The failing block and its descendants on that branch
+    /// are then marked invalid (only for real consensus failures, never for I/O or
+    /// bookkeeping errors).
     pub fn reorganize_to(&self, new_tip_hash: &[u8; 32]) -> Result<Option<ChainReorg>, StorageError> {
-        let current_tip = self.tip()?;
-        let Some(current) = current_tip else {
-            // No current tip (empty node): apply all blocks from genesis (height 0)
-            // up to new_tip_hash in height order. This handles the case where an
-            // empty node receives Block 0 via P2P and then subsequent blocks.
-            let mut path: Vec<[u8; 32]> = Vec::new();
+        let _guard = self.lock_chain();
+        match self.reorganize_locked(new_tip_hash) {
+            Ok(reorg) => Ok(reorg),
+            Err(e) => Err(self.handle_reorg_error(e)?),
+        }
+    }
+
+    /// Record the consequences of a failed reorg (mark invalid / forget) and return the
+    /// error to report.
+    fn handle_reorg_error(&self, e: ReorgError) -> Result<StorageError, StorageError> {
+        match e {
+            ReorgError::Invalid { bad, err } => {
+                self.mark_invalid(&bad)?;
+                Ok(err)
+            }
+            ReorgError::Unconnectable { hashes, err } => {
+                self.forget_unconnectable(&hashes)?;
+                Ok(err)
+            }
+            ReorgError::Other(err) => Ok(err),
+        }
+    }
+
+    fn reorganize_locked(&self, new_tip_hash: &[u8; 32]) -> Result<Option<ChainReorg>, ReorgError> {
+        let current = self.tip()?;
+        if current.as_ref().is_some_and(|c| c.hash == *new_tip_hash) {
+            return Ok(None);
+        }
+
+        // Walk the new branch back (via prev_hash) until it meets the active chain
+        // (hash->height index) or genesis. Only the new branch is walked, never the whole
+        // active chain, and the active tip's block data is not needed here.
+        let mut new_path: Vec<[u8; 32]> = Vec::new(); // [new_tip, ..., child_of_ancestor]
+        let mut ancestor_height: Option<u64> = None;
+        {
+            let read_txn = self.db.begin_read().map_err(StorageError::from)?;
+            let blocks_by_hash = read_txn.open_table(BLOCKS_BY_HASH).map_err(StorageError::from)?;
+            let hash_idx = read_txn
+                .open_table(BLOCK_HASH_TO_HEIGHT)
+                .map_err(StorageError::from)?;
+            let invalid = read_txn.open_table(INVALID_BLOCKS).map_err(StorageError::from)?;
             let mut hash = *new_tip_hash;
             loop {
-                let block = self
-                    .get_block_by_hash_direct(&hash)?
-                    .ok_or_else(|| StorageError::BlockNotFound(hash))?;
-                path.push(hash);
+                if current.is_some() {
+                    if let Some(h) = hash_idx.get(&hash).map_err(StorageError::from)? {
+                        ancestor_height = Some(h.value());
+                        break;
+                    }
+                }
+                if invalid.get(&hash).map_err(StorageError::from)?.is_some() {
+                    new_path.push(hash);
+                    return Err(ReorgError::Invalid {
+                        bad: new_path,
+                        err: StorageError::KnownInvalidBlock(hash),
+                    });
+                }
+                let block: Block = match blocks_by_hash.get(&hash).map_err(StorageError::from)? {
+                    Some(guard) => serde_json::from_slice(guard.value()).map_err(StorageError::from)?,
+                    None => {
+                        if new_path.is_empty() {
+                            return Err(ReorgError::Other(StorageError::BlockNotFound(hash)));
+                        }
+                        return Err(ReorgError::Unconnectable {
+                            hashes: new_path,
+                            err: StorageError::BlockNotFound(hash),
+                        });
+                    }
+                };
+                new_path.push(hash);
                 if block.header.height == 0 {
+                    if current.is_some() {
+                        // A different Block 0 than ours: can never connect.
+                        return Err(ReorgError::Invalid {
+                            bad: new_path,
+                            err: StorageError::PrevHashMismatch,
+                        });
+                    }
                     break;
                 }
                 hash = block.header.prev_hash;
             }
-            path.reverse(); // genesis first, then ascending height
-            let mut applied_blocks: Vec<[u8; 32]> = Vec::new();
-            for hash in &path {
-                let block = self
-                    .get_block_by_hash_direct(hash)?
-                    .ok_or_else(|| StorageError::BlockNotFound(*hash))?;
-                match self.apply_block_at(&block, block.header.timestamp) {
-                    Ok(()) => applied_blocks.push(*hash),
-                    Err(e) => {
-                        // The candidate block failed consensus validation. Demote it so it
-                        // can never be selected as the best-chain tip, and recompute the
-                        // best tip from the remaining valid blocks.
-                        self.demote_best_tip_candidate(hash)?;
-                        return Err(e);
-                    }
-                }
-            }
-            let new_tip = self.tip()?;
-            return Ok(Some(ChainReorg {
-                old_tip: None,
-                new_tip,
-                undone_blocks: Vec::new(),
-                applied_blocks,
-            }));
-        };
-        if current.hash == *new_tip_hash {
-            return Ok(None);
         }
 
-        // Build the current branch path: tip -> ... -> genesis (inclusive).
-        let mut current_path: Vec<[u8; 32]> = Vec::new();
-        let mut cur_hash = current.hash;
-        loop {
-            current_path.push(cur_hash);
-            let block = self
-                .get_block_by_hash_direct(&cur_hash)?
-                .ok_or_else(|| StorageError::BlockNotFound(cur_hash))?;
-            if block.header.height == 0 {
-                break;
-            }
-            cur_hash = block.header.prev_hash;
-        }
-        let mut new_hash = *new_tip_hash;
-        let mut common_index: Option<usize> = None;
-        let mut new_path: Vec<[u8; 32]> = Vec::new();
-        loop {
-            if let Some(idx) = current_path.iter().position(|h| *h == new_hash) {
-                common_index = Some(idx);
-                break;
-            }
-            let block = self
-                .get_block_by_hash_direct(&new_hash)?
-                .ok_or_else(|| StorageError::BlockNotFound(new_hash))?;
-            new_path.push(new_hash);
-            if block.header.height == 0 {
-                // Genesis is on the current branch, so we should have matched above.
-                break;
-            }
-            new_hash = block.header.prev_hash;
-        }
-        let common_idx = common_index
-            .ok_or_else(|| StorageError::BlockNotFound(*new_tip_hash))?;
-
+        let write_txn = self.db.begin_write().map_err(StorageError::from)?;
         let mut undone_blocks: Vec<[u8; 32]> = Vec::new();
         let mut applied_blocks: Vec<[u8; 32]> = Vec::new();
 
-        // Roll back current branch blocks from tip down to (but not including) the common
-        // ancestor: current_path[0] is the tip, current_path[common_idx] is the ancestor.
-        for hash in current_path.iter().take(common_idx) {
-            self.rollback_block(hash)?;
-            undone_blocks.push(*hash);
+        // Roll back the active chain down to the common ancestor.
+        if let Some(ancestor) = ancestor_height {
+            loop {
+                let tip = {
+                    let meta = write_txn.open_table(CHAIN_META).map_err(StorageError::from)?;
+                    read_tip_from_meta(&meta)?
+                };
+                let Some(tip) = tip else { break };
+                if tip.height <= ancestor {
+                    break;
+                }
+                Self::rollback_block_in_txn(&write_txn, &tip.hash)?;
+                undone_blocks.push(tip.hash);
+            }
         }
 
-        // Apply new branch blocks from the common ancestor's child down to new tip.
-        // `new_path` is [new_tip, ..., child_of_common]; reverse for application order.
+        // Apply the new branch from the ancestor's child up to the new tip.
         new_path.reverse();
-        for hash in &new_path {
-            let block = self
-                .get_block_by_hash_direct(hash)?
-                .ok_or_else(|| StorageError::BlockNotFound(*hash))?;
+        for (i, hash) in new_path.iter().enumerate() {
+            let block: Block = {
+                let blocks_by_hash = write_txn.open_table(BLOCKS_BY_HASH).map_err(StorageError::from)?;
+                let guard = blocks_by_hash
+                    .get(hash)
+                    .map_err(StorageError::from)?
+                    .ok_or(StorageError::BlockNotFound(*hash))?;
+                serde_json::from_slice(guard.value()).map_err(StorageError::from)?
+            };
             // Use the block's own timestamp as the validator clock so replaying valid
             // blocks onto a branch cannot be falsely rejected as "too far in the future"
             // by a stale wall-clock `unix_now()`. MTP and all other consensus checks
             // remain intact.
-            match self.apply_block_at(&block, block.header.timestamp) {
-                Ok(()) => applied_blocks.push(*hash),
-                Err(e) => {
-                    // The candidate block failed consensus validation. Demote it so it can
-                    // never be selected as the best-chain tip, and recompute the best tip
-                    // from the remaining valid blocks.
-                    self.demote_best_tip_candidate(hash)?;
-                    return Err(e);
+            if let Err(err) = Self::apply_block_in_txn(&write_txn, &block, block.header.timestamp) {
+                // Dropping `write_txn` here discards every rollback and apply above.
+                drop(write_txn);
+                if err.is_block_invalid() {
+                    return Err(ReorgError::Invalid {
+                        bad: new_path[i..].to_vec(),
+                        err,
+                    });
                 }
+                return Err(ReorgError::Other(err));
             }
+            applied_blocks.push(*hash);
         }
+        write_txn.commit().map_err(StorageError::from)?;
 
-        let old_tip = Some(ChainTip {
-            height: current.height,
-            hash: current.hash,
-        });
         let new_tip = self.tip()?;
         Ok(Some(ChainReorg {
-            old_tip,
+            old_tip: current,
             new_tip,
             undone_blocks,
             applied_blocks,
@@ -1340,18 +1567,218 @@ impl ChainStorage {
 
     /// Activate the best chain: if the best-chain tip (highest cumulative work) differs from
     /// the current tip, reorganize to it. Returns `Some(ChainReorg)` if a reorg occurred,
-    /// or `Ok(None)` if the current tip is already the best.
+    /// or `Ok(None)` if the current tip is already the best. If the best candidate turns
+    /// out to be invalid it is demoted and the error is returned (the node stays on, or
+    /// moves to, the best remaining valid chain).
     pub fn activate_best_chain(&self) -> Result<Option<ChainReorg>, StorageError> {
-        let best_tip = self.get_best_tip()?;
-        let Some(best) = best_tip else {
-            return Ok(None);
-        };
-        let current = self.tip()?;
-        match current {
-            Some(tip) if tip.hash == best.hash => Ok(None),
-            _ => self.reorganize_to(&best.hash),
+        let _guard = self.lock_chain();
+        let outcome = self.activate_best_chain_locked()?;
+        match (outcome.reorg, outcome.invalid) {
+            (Some(reorg), _) => Ok(Some(reorg)),
+            (None, Some(err)) => Err(err),
+            (None, None) => Ok(None),
         }
     }
+
+    /// Fork choice. Must be called with `chain_lock` held. Tries the best candidate; if it
+    /// is invalid, demotes it and tries the next best, a bounded number of times.
+    fn activate_best_chain_locked(&self) -> Result<Activation, StorageError> {
+        const MAX_ATTEMPTS: usize = 8;
+        let mut first_invalid: Option<StorageError> = None;
+        for _ in 0..MAX_ATTEMPTS {
+            let Some(best) = self.best_tip_hash()? else {
+                break;
+            };
+            if self.tip()?.is_some_and(|t| t.hash == best) {
+                break;
+            }
+            match self.reorganize_locked(&best) {
+                Ok(reorg) => {
+                    return Ok(Activation {
+                        reorg,
+                        invalid: first_invalid,
+                    })
+                }
+                Err(ReorgError::Other(err)) => return Err(err),
+                Err(e) => {
+                    let err = self.handle_reorg_error(e)?;
+                    eprintln!("storage: best-chain candidate rejected: {err}");
+                    if first_invalid.is_none() {
+                        first_invalid = Some(err);
+                    }
+                }
+            }
+        }
+        Ok(Activation {
+            reorg: None,
+            invalid: first_invalid,
+        })
+    }
+
+    /// Store a block received from a peer and run fork choice, as ONE step under the
+    /// chain lock (no other thread can apply, store or reorg in between).
+    ///
+    /// - A block already marked invalid, or whose parent is invalid, is rejected with
+    ///   [`StorageError::KnownInvalidBlock`].
+    /// - A block already stored is not re-stored; fork choice still runs (cheap when the
+    ///   active tip is already the best) so a node can recover from an earlier failure.
+    /// - `invalid` in the result is set if fork choice found the best candidate invalid.
+    pub fn accept_block(&self, block: &Block) -> Result<BlockAcceptance, StorageError> {
+        let _guard = self.lock_chain();
+        let hash = block.hash();
+        if self.is_known_invalid(&hash)? {
+            return Err(StorageError::KnownInvalidBlock(hash));
+        }
+        let already_known = self.get_block_by_hash_direct(&hash)?.is_some();
+        if !already_known {
+            self.store_unvalidated_block_locked(block)?;
+        }
+        let activation = self.activate_best_chain_locked()?;
+        let invalid = activation.invalid;
+        if invalid.is_some() && self.is_known_invalid(&hash)? {
+            // The block we were just given (or its branch) is invalid.
+            return Err(invalid.unwrap_or(StorageError::KnownInvalidBlock(hash)));
+        }
+        if let Some(err) = invalid {
+            eprintln!("storage: another best-chain candidate was invalid: {err}");
+        }
+        Ok(if already_known {
+            BlockAcceptance::AlreadyKnown {
+                reorg: activation.reorg,
+            }
+        } else {
+            BlockAcceptance::Stored {
+                reorg: activation.reorg,
+            }
+        })
+    }
+
+    /// Startup consistency check and repair, run before the node serves anything.
+    ///
+    /// Walks the top [`STARTUP_INDEX_CHECK_DEPTH`] blocks of the active chain (from the
+    /// height index, which is authoritative for the active chain) and restores any
+    /// missing `blocks_by_hash`, hash->height or cumulative-work entry, clears wrong
+    /// invalid/unconnected flags on active blocks, and recomputes the best tip if it is
+    /// missing, unloadable, invalid or has less work than the active tip. This repairs a
+    /// store left by the pre-fix race (active tip deleted from `blocks_by_hash`).
+    pub fn repair_chain_state(&self) -> Result<RepairReport, StorageError> {
+        let _guard = self.lock_chain();
+        let mut report = RepairReport::default();
+        let write_txn = self.db.begin_write()?;
+        {
+            let blocks = write_txn.open_table(BLOCKS_BY_HEIGHT)?;
+            let mut blocks_by_hash = write_txn.open_table(BLOCKS_BY_HASH)?;
+            let mut hash_idx = write_txn.open_table(BLOCK_HASH_TO_HEIGHT)?;
+            let mut block_work = write_txn.open_table(BLOCK_WORK)?;
+            let mut unconnected = write_txn.open_table(UNCONNECTED_BLOCKS)?;
+            let mut invalid = write_txn.open_table(INVALID_BLOCKS)?;
+            let mut meta = write_txn.open_table(CHAIN_META)?;
+
+            let Some(tip) = read_tip_from_meta(&meta)? else {
+                return Ok(report);
+            };
+            let lowest = tip.height.saturating_sub(STARTUP_INDEX_CHECK_DEPTH);
+
+            // Collect the active chain (lowest first) from the height index.
+            let mut chain: Vec<(u64, [u8; 32], Block)> = Vec::new();
+            for h in lowest..=tip.height {
+                let guard = blocks
+                    .get(h)?
+                    .ok_or(StorageError::CorruptedMetadata("blocks_by_height"))?;
+                let block: Block = serde_json::from_slice(guard.value())?;
+                chain.push((h, block.hash(), block));
+            }
+            if chain.last().map(|c| c.1) != Some(tip.hash) {
+                return Err(StorageError::CorruptedMetadata(META_TIP_HASH));
+            }
+
+            for (h, hash, block) in &chain {
+                if blocks_by_hash.get(hash)?.is_none() {
+                    let bytes = serde_json::to_vec(block)?;
+                    blocks_by_hash.insert(hash, bytes.as_slice())?;
+                    report.restored_blocks.push(*hash);
+                }
+                if hash_idx.get(hash)?.is_none() {
+                    hash_idx.insert(hash, *h)?;
+                    report.restored_blocks.push(*hash);
+                }
+                let flagged_invalid = invalid.remove(hash)?.is_some();
+                let flagged_unconnected = unconnected.remove(hash)?.is_some();
+                if flagged_invalid || flagged_unconnected {
+                    report.cleared_flags.push(*hash);
+                }
+                if read_block_work(&block_work, hash)?.is_none() {
+                    let parent_work: u128 = if *h == 0 {
+                        0
+                    } else {
+                        match read_block_work(&block_work, &block.header.prev_hash)? {
+                            Some(w) => w,
+                            // Parent work unknown too (older than the check window):
+                            // leave this entry alone rather than guess.
+                            None => continue,
+                        }
+                    };
+                    let cumulative = parent_work
+                        .checked_add(compute_block_work(&block.header.target))
+                        .ok_or(ConsensusError::Overflow)?;
+                    block_work.insert(hash, cumulative.to_le_bytes().as_slice())?;
+                    report.restored_work.push(*hash);
+                }
+            }
+
+            // Is the best-tip metadata still sound?
+            let active_work = read_block_work(&block_work, &tip.hash)?.unwrap_or(0);
+            let best_hash: Option<[u8; 32]> = match meta.get(META_BEST_TIP_HASH)? {
+                Some(g) => g.value().try_into().ok(),
+                None => None,
+            };
+            let best_ok = match best_hash {
+                Some(b) => {
+                    blocks_by_hash.get(&b)?.is_some()
+                        && invalid.get(&b)?.is_none()
+                        && read_block_work(&block_work, &b)?.is_some_and(|w| w >= active_work)
+                }
+                None => false,
+            };
+            if !best_ok || !report.is_empty() {
+                let before = best_hash;
+                Self::recompute_best_tip(&mut block_work, &mut blocks_by_hash, &mut meta)?;
+                let after: Option<[u8; 32]> = match meta.get(META_BEST_TIP_HASH)? {
+                    Some(g) => g.value().try_into().ok(),
+                    None => None,
+                };
+                report.best_tip_recomputed = !best_ok || before != after;
+            }
+        }
+        if report.is_empty() {
+            drop(write_txn);
+        } else {
+            write_txn.commit()?;
+        }
+        Ok(report)
+    }
+}
+
+/// Internal reorg failure, saying what (if anything) to demote.
+enum ReorgError {
+    /// `bad[0]` failed consensus validation; every later entry descends from it.
+    Invalid { bad: Vec<[u8; 32]>, err: StorageError },
+    /// These side-chain blocks cannot connect (an ancestor is missing).
+    Unconnectable { hashes: Vec<[u8; 32]>, err: StorageError },
+    /// Our own I/O or bookkeeping error: demote nothing.
+    Other(StorageError),
+}
+
+impl From<StorageError> for ReorgError {
+    fn from(e: StorageError) -> Self {
+        ReorgError::Other(e)
+    }
+}
+
+/// Result of one fork-choice run.
+struct Activation {
+    reorg: Option<ChainReorg>,
+    invalid: Option<StorageError>,
 }
 
 /// Current wall-clock seconds since the Unix epoch.
@@ -2730,9 +3157,19 @@ mod tests {
         let best_after = storage.get_best_tip().unwrap().unwrap();
         assert_ne!(best_after.hash, s3.hash(), "invalid block demoted from best tip");
 
-        // The current tip is the last successfully applied side-chain block (s2).
-        assert_eq!(storage.tip_height().unwrap(), Some(2));
-        assert_eq!(storage.tip().unwrap().unwrap().hash, s2.hash());
+        // The reorg is atomic: nothing was committed, so the node is still on its
+        // original tip b3 (not half-way on s2).
+        assert_eq!(storage.tip_height().unwrap(), Some(3));
+        assert_eq!(storage.tip().unwrap().unwrap().hash, b3.hash());
+        assert_eq!(best_after.hash, b3.hash(), "active tip wins the recompute");
+        // s3 is remembered as invalid and cannot be stored again.
+        assert!(storage.is_known_invalid(&s3.hash()).unwrap());
+        assert!(matches!(
+            storage.store_unvalidated_block(&s3),
+            Err(StorageError::KnownInvalidBlock(_))
+        ));
+        // The valid side block s2 is untouched.
+        assert!(storage.get_block_by_hash_direct(&s2.hash()).unwrap().is_some());
     }
 
     // ---- Fix 3: height index cleanup on rollback/reorg ----
@@ -3524,5 +3961,272 @@ mod tests {
         let txn = storage.db.begin_read().unwrap();
         let table = txn.open_table(UNCONNECTED_BLOCKS).unwrap();
         table.get(hash).unwrap().is_some()
+    }
+
+    // ---- Same-height block race + fork handling (mainnet height 13,095) ----
+
+    /// Main chain genesis -> b1 -> b2, plus two rival children of b2 at height 3
+    /// (`a` = the block seen first, `b` = the rival),
+    /// with equal work. Returns (b2, a, b).
+    fn race_fixture(storage: &ChainStorage, addr: &str) -> (Block, Block, Block, [u8; 32]) {
+        let (genesis, chain_id) = simple_genesis(storage, addr);
+        let b1 = reorg_child(&genesis, 1, T0 + 30, vec![coinbase_to(addr, block_subsidy(1), chain_id)]);
+        let b2 = reorg_child(&b1, 2, T0 + 60, vec![coinbase_to(addr, block_subsidy(2), chain_id)]);
+        storage.apply_block_at(&b1, T0 + 30).unwrap();
+        storage.apply_block_at(&b2, T0 + 60).unwrap();
+        let other = derive_address(b"rival miner");
+        let a = reorg_child(&b2, 3, T0 + 90, vec![coinbase_to(addr, block_subsidy(3), chain_id)]);
+        let b = reorg_child(&b2, 3, T0 + 90, vec![coinbase_to(&other, block_subsidy(3), chain_id)]);
+        assert_ne!(a.hash(), b.hash());
+        assert_eq!(a.header.target, b.header.target, "rivals carry equal work");
+        (b2, a, b, chain_id)
+    }
+
+    fn assert_tip_loadable(storage: &ChainStorage) {
+        let tip = storage.tip().unwrap().expect("tip");
+        assert!(
+            storage.get_block_by_hash_direct(&tip.hash).unwrap().is_some(),
+            "active tip must always be loadable by hash"
+        );
+        assert_eq!(storage.active_height_of(&tip.hash).unwrap(), Some(tip.height));
+        let best = storage.get_best_tip().unwrap().expect("best tip");
+        assert_eq!(best.hash, tip.hash, "best tip == active tip after fork choice");
+    }
+
+    /// Deterministic replay of the race: A (13,095) applied, rival B
+    /// (13,095) arrives, B again ("already known"), then B's child C (13,096), then D.
+    /// Before the fix this ended with the active tip deleted and every later block
+    /// failing with "block not found".
+    #[test]
+    fn replay_13095_race_sequence_reorgs_cleanly() {
+        let tmp = TempDb::new("race_replay");
+        let storage = ChainStorage::open(&tmp.path).unwrap();
+        let addr = derive_address(b"miner");
+        let (_b2, a, b, chain_id) = race_fixture(&storage, &addr);
+
+        // A arrives first and becomes the tip.
+        let r = storage.accept_block(&a).unwrap();
+        assert!(matches!(r, BlockAcceptance::Stored { reorg: Some(_) }));
+        assert_eq!(storage.tip().unwrap().unwrap().hash, a.hash());
+
+        // Rival B with equal work: stored on the side, NOT applied, tip unchanged.
+        let r = storage.accept_block(&b).unwrap();
+        assert_eq!(r, BlockAcceptance::Stored { reorg: None });
+        assert_eq!(storage.tip().unwrap().unwrap().hash, a.hash(), "first seen wins a tie");
+        assert_eq!(storage.active_height_of(&b.hash()).unwrap(), None);
+        assert_tip_loadable(&storage);
+
+        // B again: already known, nothing changes.
+        let r = storage.accept_block(&b).unwrap();
+        assert_eq!(r, BlockAcceptance::AlreadyKnown { reorg: None });
+        assert_tip_loadable(&storage);
+
+        // C on top of B: B's branch is now heavier -> atomic reorg A -> B, C.
+        let c = reorg_child(&b, 4, T0 + 120, vec![coinbase_to(&addr, block_subsidy(4), chain_id)]);
+        let r = storage.accept_block(&c).unwrap();
+        let BlockAcceptance::Stored { reorg: Some(reorg) } = r else {
+            panic!("expected a reorg, got {r:?}");
+        };
+        assert_eq!(reorg.undone_blocks, vec![a.hash()]);
+        assert_eq!(reorg.applied_blocks, vec![b.hash(), c.hash()]);
+        assert_eq!(storage.tip().unwrap().unwrap().hash, c.hash());
+        assert_eq!(storage.active_height_of(&b.hash()).unwrap(), Some(3));
+        assert_eq!(storage.active_height_of(&a.hash()).unwrap(), None);
+        // The losing block A is still stored (side chain), never deleted.
+        assert!(storage.get_block_by_hash_direct(&a.hash()).unwrap().is_some());
+        assert_tip_loadable(&storage);
+
+        // The chain keeps growing: D on C applies normally.
+        let d = reorg_child(&c, 5, T0 + 150, vec![coinbase_to(&addr, block_subsidy(5), chain_id)]);
+        let r = storage.accept_block(&d).unwrap();
+        assert!(matches!(r, BlockAcceptance::Stored { reorg: Some(_) }));
+        assert_eq!(storage.tip_height().unwrap(), Some(5));
+        assert_tip_loadable(&storage);
+
+        // UTXO set follows the winning branch: B's coinbase exists, A's does not.
+        let b_cb = OutPoint { txid: b.transactions[0].coinbase_txid(3), vout: 0 };
+        let a_cb = OutPoint { txid: a.transactions[0].coinbase_txid(3), vout: 0 };
+        assert!(storage.get_utxo(&b_cb).unwrap().is_some());
+        assert!(storage.get_utxo(&a_cb).unwrap().is_none());
+    }
+
+    /// The real 13,095 trigger: the two rival blocks arrive on two peer threads at the
+    /// same moment. Repeated many times; the store must always end consistent.
+    #[test]
+    fn concurrent_rival_blocks_never_corrupt_the_store() {
+        for round in 0..12 {
+            let tmp = TempDb::new(&format!("race_concurrent_{round}"));
+            let storage = std::sync::Arc::new(ChainStorage::open(&tmp.path).unwrap());
+            let addr = derive_address(b"miner");
+            let (_b2, a, b, chain_id) = race_fixture(&storage, &addr);
+
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let handles: Vec<_> = [a.clone(), b.clone()]
+                .into_iter()
+                .map(|blk| {
+                    let storage = storage.clone();
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        // Each "peer" sends its block twice, like the retries in the log.
+                        let first = storage.accept_block(&blk);
+                        let second = storage.accept_block(&blk);
+                        (first.is_ok(), second.is_ok())
+                    })
+                })
+                .collect();
+            for h in handles {
+                let (first, second) = h.join().unwrap();
+                assert!(first && second, "round {round}: a valid rival must never error");
+            }
+
+            let tip = storage.tip().unwrap().unwrap();
+            assert_eq!(tip.height, 3);
+            assert!(tip.hash == a.hash() || tip.hash == b.hash());
+            assert_tip_loadable(&storage);
+            assert!(storage.get_block_by_hash_direct(&a.hash()).unwrap().is_some());
+            assert!(storage.get_block_by_hash_direct(&b.hash()).unwrap().is_some());
+
+            // Whichever lost, its child must reorg the node onto that branch.
+            let loser = if tip.hash == a.hash() { &b } else { &a };
+            let child = reorg_child(loser, 4, T0 + 120, vec![coinbase_to(&addr, block_subsidy(4), chain_id)]);
+            storage.accept_block(&child).unwrap();
+            assert_eq!(storage.tip().unwrap().unwrap().hash, child.hash(), "round {round}");
+            assert_tip_loadable(&storage);
+        }
+    }
+
+    /// Recreates the on-disk damage the pre-fix code left behind (active tip A deleted from
+    /// `blocks_by_hash` and `block_work`, best tip pointing at B's child C) and checks
+    /// that the startup repair restores A and fork choice then moves to C.
+    #[test]
+    fn repair_fixes_store_left_by_13095_bug() {
+        let tmp = TempDb::new("race_repair");
+        let storage = ChainStorage::open(&tmp.path).unwrap();
+        let addr = derive_address(b"miner");
+        let (_b2, a, b, chain_id) = race_fixture(&storage, &addr);
+        storage.apply_block_at(&a, T0 + 90).unwrap();
+        storage.store_unvalidated_block(&b).unwrap();
+        let c = reorg_child(&b, 4, T0 + 120, vec![coinbase_to(&addr, block_subsidy(4), chain_id)]);
+        storage.store_unvalidated_block(&c).unwrap();
+
+        // Simulate the old demote_best_tip_candidate(A) side effects.
+        let a_hash = a.hash();
+        let c_hash = c.hash();
+        let c_work = storage.get_block_work(&c_hash).unwrap().unwrap();
+        {
+            let w = storage.db.begin_write().unwrap();
+            {
+                let mut by_hash = w.open_table(BLOCKS_BY_HASH).unwrap();
+                let mut work = w.open_table(BLOCK_WORK).unwrap();
+                let mut meta = w.open_table(CHAIN_META).unwrap();
+                by_hash.remove(&a_hash).unwrap();
+                work.remove(&a_hash).unwrap();
+                meta.insert(META_BEST_TIP_HASH, c_hash.as_slice()).unwrap();
+                meta.insert(META_BEST_TIP_WORK, c_work.to_le_bytes().as_slice()).unwrap();
+            }
+            w.commit().unwrap();
+        }
+        assert!(storage.get_block_by_hash_direct(&a_hash).unwrap().is_none(), "damage in place");
+        assert_eq!(storage.tip().unwrap().unwrap().hash, a_hash);
+
+        let report = storage.repair_chain_state().unwrap();
+        assert!(report.restored_blocks.contains(&a_hash));
+        assert!(report.restored_work.contains(&a_hash));
+        assert!(storage.get_block_by_hash_direct(&a_hash).unwrap().is_some());
+
+        let reorg = storage.activate_best_chain().unwrap().expect("switches to heavier C");
+        assert_eq!(reorg.undone_blocks, vec![a_hash]);
+        assert_eq!(storage.tip().unwrap().unwrap().hash, c_hash);
+        assert_tip_loadable(&storage);
+
+        // A second repair on a healthy store changes nothing.
+        assert!(storage.repair_chain_state().unwrap().is_empty());
+    }
+
+    /// Same damage, but through `ChainNode::open`, which is what the daemon runs at
+    /// startup: the node comes up already on the heavier chain.
+    #[test]
+    fn node_open_repairs_and_activates_best_chain() {
+        let base = std::env::temp_dir().join(format!(
+            "qtmc-node-repair-{}-{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let db_path = base.join("chain.redb");
+        let addr = derive_address(b"miner");
+        let c_hash;
+        {
+            let storage = ChainStorage::open(&db_path).unwrap();
+            let (_b2, a, b, chain_id) = race_fixture(&storage, &addr);
+            storage.apply_block_at(&a, T0 + 90).unwrap();
+            storage.store_unvalidated_block(&b).unwrap();
+            let c = reorg_child(&b, 4, T0 + 120, vec![coinbase_to(&addr, block_subsidy(4), chain_id)]);
+            storage.store_unvalidated_block(&c).unwrap();
+            c_hash = c.hash();
+            let w = storage.db.begin_write().unwrap();
+            {
+                let mut by_hash = w.open_table(BLOCKS_BY_HASH).unwrap();
+                by_hash.remove(&a.hash()).unwrap();
+            }
+            w.commit().unwrap();
+        }
+        let node = crate::node::ChainNode::open(&base, crate::node::NetworkMode::Devnet).unwrap();
+        assert_eq!(node.storage().tip().unwrap().unwrap().hash, c_hash);
+        assert_tip_loadable(node.storage());
+        drop(node);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// An error that describes our own state (here: the tip moved, so the block no longer
+    /// connects) must never mark a valid block invalid or delete it. This is the exact
+    /// misclassification that deleted the active tip from the block index.
+    #[test]
+    fn bookkeeping_errors_never_demote_blocks() {
+        assert!(!StorageError::UnexpectedBlockHeight { expected: 2, got: 1 }.is_block_invalid());
+        assert!(!StorageError::PrevHashMismatch.is_block_invalid());
+        assert!(!StorageError::BlockNotFound([0u8; 32]).is_block_invalid());
+        assert!(StorageError::InsufficientProofOfWork.is_block_invalid());
+        assert!(StorageError::MissingUtxo(OutPoint { txid: [0u8; 32], vout: 0 }).is_block_invalid());
+
+        let tmp = TempDb::new("race_no_demote");
+        let storage = ChainStorage::open(&tmp.path).unwrap();
+        let addr = derive_address(b"miner");
+        let (_b2, a, _b, _chain_id) = race_fixture(&storage, &addr);
+        storage.accept_block(&a).unwrap();
+        // A stale caller re-applies A directly: rejected, but A stays intact and active.
+        let err = storage.apply_block_at(&a, T0 + 90).unwrap_err();
+        assert!(matches!(err, StorageError::UnexpectedBlockHeight { expected: 4, got: 3 }));
+        assert!(!storage.is_known_invalid(&a.hash()).unwrap());
+        assert_tip_loadable(&storage);
+    }
+
+    /// A child of a block already found invalid is refused on arrival.
+    #[test]
+    fn child_of_invalid_block_is_rejected() {
+        let tmp = TempDb::new("race_invalid_child");
+        let storage = ChainStorage::open(&tmp.path).unwrap();
+        let addr = derive_address(b"miner");
+        let (b2, a, _b, chain_id) = race_fixture(&storage, &addr);
+        storage.accept_block(&a).unwrap();
+        // Rival at height 3 whose coinbase over-pays: valid header, invalid body.
+        let bad = reorg_child(&b2, 3, T0 + 91, vec![coinbase_to(&addr, block_subsidy(3) + 1, chain_id)]);
+        let bad_child = reorg_child(&bad, 4, T0 + 120, vec![coinbase_to(&addr, block_subsidy(4), chain_id)]);
+        storage.accept_block(&bad).unwrap(); // equal work: side chain, not yet validated
+        let err = storage.accept_block(&bad_child).unwrap_err();
+        assert!(err.is_block_invalid(), "{err}");
+        assert!(storage.is_known_invalid(&bad.hash()).unwrap());
+        assert!(storage.is_known_invalid(&bad_child.hash()).unwrap());
+        assert_eq!(storage.tip().unwrap().unwrap().hash, a.hash(), "node stays on A");
+        assert_tip_loadable(&storage);
+        // Resending either is an error; a grandchild is refused too.
+        assert!(matches!(storage.accept_block(&bad), Err(StorageError::KnownInvalidBlock(_))));
+        let grandchild = reorg_child(&bad_child, 5, T0 + 150, vec![coinbase_to(&addr, block_subsidy(5), chain_id)]);
+        assert!(matches!(
+            storage.accept_block(&grandchild),
+            Err(StorageError::KnownInvalidBlock(_))
+        ));
     }
 }

@@ -70,6 +70,16 @@ Use one or more as `--peer`. More seeds will be added here as the network grows.
 
 ### Upgrading
 
+**v0.1.3 (recommended for every node, especially miners).** Fixes two fork-handling bugs. (1) When
+two miners found a block at the same height at the same moment, a node that received both on
+different connections could corrupt its block index and stop accepting new blocks ("block not
+found"). Block handling is now serialized, a chain switch is applied all-or-nothing, only blocks that
+really break consensus rules are rejected, and a tie keeps the block seen first. On startup the node
+checks its recent chain and repairs the damage left by the old bug, then switches to the chain with
+the most work. (2) A node whose own branch was long could loop re-downloading blocks it already had
+and get disconnected by the peer's rate limit; sync now continues from the last block received. Same
+chain and protocol as v0.1.2: rebuild and restart on your existing data directory.
+
 **v0.1.2 (optional, no node behaviour change).** The Docker image now also contains
 `qtmc-wallet` and `qtmc-mcp-wallet`, so you can create a wallet and send without installing
 Rust (see [Wallet with Docker](#wallet-with-docker-no-rust)). Adds a read-only `get_miner_stats`

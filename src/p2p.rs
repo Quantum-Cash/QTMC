@@ -161,6 +161,37 @@ const SCORE_INVALID_BLOCK: u32 = 50;
 /// (bad signature, wrong chain_id, oversize transaction).
 const SCORE_INVALID_TRANSACTION: u32 = 50;
 
+
+/// What happened to a block received from a peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteBlockOutcome {
+    /// New block, now on the active chain (`reorged`: it caused a chain switch).
+    Applied { reorged: bool },
+    /// New block, stored on a side chain (no more work than the active tip yet).
+    StoredSideChain,
+    /// We already had it (`active`: it is on the active chain).
+    AlreadyKnown { active: bool },
+}
+
+impl RemoteBlockOutcome {
+    /// Short log phrase.
+    pub fn describe(&self) -> &'static str {
+        match self {
+            RemoteBlockOutcome::Applied { reorged: false } => "applied received block",
+            RemoteBlockOutcome::Applied { reorged: true } => {
+                "applied received block (reorg to heavier chain)"
+            }
+            RemoteBlockOutcome::StoredSideChain => "stored received side-chain block",
+            RemoteBlockOutcome::AlreadyKnown { active: true } => {
+                "received block already known (active chain)"
+            }
+            RemoteBlockOutcome::AlreadyKnown { active: false } => {
+                "received block already known (side chain)"
+            }
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum P2pError {
     #[error("I/O error: {0}")]
@@ -257,14 +288,27 @@ struct Peer {
 struct TokenBucket {
     tokens: f64,
     last_refill: Instant,
+    /// Messages we asked for (one per block requested with `GetBlocks`). They are
+    /// spent before regular tokens, so a peer answering our own request is never
+    /// rate-limited for it. Capped at [`MAX_SOLICITED_CREDIT`].
+    solicited: u32,
 }
+
+/// Upper bound on outstanding solicited-message credit (two full batches).
+const MAX_SOLICITED_CREDIT: u32 = 2 * MAX_BLOCKS_PER_RESPONSE as u32;
 
 impl TokenBucket {
     fn new() -> Self {
         Self {
             tokens: MESSAGE_BURST as f64,
             last_refill: Instant::now(),
+            solicited: 0,
         }
+    }
+
+    /// Credit `n` messages we just requested from this peer.
+    fn grant_solicited(&mut self, n: u32) {
+        self.solicited = self.solicited.saturating_add(n).min(MAX_SOLICITED_CREDIT);
     }
 
     /// Refill tokens based on elapsed time, then try to consume one token.
@@ -275,6 +319,10 @@ impl TokenBucket {
         self.tokens = (self.tokens + elapsed * MESSAGE_REFILL_RATE_PER_SEC)
             .min(MESSAGE_BURST as f64);
         self.last_refill = now;
+        if self.solicited > 0 {
+            self.solicited -= 1;
+            return true;
+        }
         if self.tokens >= 1.0 {
             self.tokens -= 1.0;
             true
@@ -775,7 +823,7 @@ impl P2pServer {
             let after_hash = local_tip
                 .map(|t| hex::encode(t.hash))
                 .unwrap_or_else(|| "00".repeat(32));
-            if let Err(e) = send_get_blocks_with_locator(&server, &peer, &after_hash) {
+            if let Err(e) = send_get_blocks_with_locator(&server, &peer, &after_hash, None) {
                 eprintln!("p2p: failed to send post-handshake GetBlocks: {e}");
                 return Err(e);
             }
@@ -837,7 +885,9 @@ impl P2pServer {
                             .map(|t| t.hash)
                             .unwrap_or([0u8; 32]);
                         let hash_clone = hex::encode(our_tip_hash);
-                        if let Err(e) = send_get_blocks_with_locator(&server, &peer, &hash_clone) {
+                        if let Err(e) =
+                            send_get_blocks_with_locator(&server, &peer, &hash_clone, None)
+                        {
                             eprintln!("p2p: failed to send GetBlocks: {e}");
                             return Err(e);
                         }
@@ -931,22 +981,35 @@ impl P2pServer {
                         "p2p: received Block height={} hash={} from peer — applying",
                         block.header.height, block.hash
                     );
-                    if let Err(e) = server.accept_remote_block(&block) {
-                        eprintln!(
-                            "p2p: failed to apply received block height={} hash={}: {e}",
-                            block.header.height, block.hash
-                        );
-                        // Invalid block from a peer: score for misbehaviour.
-                        Self::record_misbehaviour(&peer, SCORE_INVALID_BLOCK, &server, peer_addr);
-                        return Err(e);
+                    match server.accept_remote_block(&block) {
+                        Err(e) => {
+                            eprintln!(
+                                "p2p: failed to apply received block height={} hash={}: {e}",
+                                block.header.height, block.hash
+                            );
+                            // Invalid block from a peer: score for misbehaviour.
+                            Self::record_misbehaviour(
+                                &peer,
+                                SCORE_INVALID_BLOCK,
+                                &server,
+                                peer_addr,
+                            );
+                            return Err(e);
+                        }
+                        Ok(outcome) => eprintln!(
+                            "p2p: {} height={} hash={}",
+                            outcome.describe(),
+                            block.header.height,
+                            block.hash
+                        ),
                     }
-                    eprintln!(
-                        "p2p: applied received block height={} hash={}",
-                        block.header.height, block.hash
-                    );
                     blocks_in_batch += 1;
                     // Batch chaining: if the sender filled a full batch, request the
-                    // next batch from our new tip. Stop on a short batch (< MAX).
+                    // next batch. The locator starts with the LAST BLOCK THE PEER SENT
+                    // (not only our tip): when our active chain is a fork the peer does
+                    // not have, a locator built from our tip alone can match far below
+                    // the fork point, and the peer would resend the same batch of blocks
+                    // we already have forever. Stop on a short batch.
                     if blocks_in_batch >= MAX_BLOCKS_PER_RESPONSE as u32 {
                         let our_tip_hash = server
                             .node
@@ -955,7 +1018,13 @@ impl P2pServer {
                             .map(|t| t.hash)
                             .unwrap_or([0u8; 32]);
                         let hash_clone = hex::encode(our_tip_hash);
-                        if let Err(e) = send_get_blocks_with_locator(&server, &peer, &hash_clone) {
+                        let last_received = block.header.hash().ok();
+                        if let Err(e) = send_get_blocks_with_locator(
+                            &server,
+                            &peer,
+                            &hash_clone,
+                            last_received,
+                        ) {
                             eprintln!("p2p: failed to send chained GetBlocks: {e}");
                             return Err(e);
                         }
@@ -1412,23 +1481,30 @@ impl P2pServer {
     /// For an empty node (no chain_id yet), the first block received must be Block 0
     /// (genesis); the chain_id is derived from its hash and persisted so subsequent
     /// blocks can be validated against it.
-    pub fn accept_remote_block(&self, block_view: &crate::node::BlockView) -> Result<(), P2pError> {
+    pub fn accept_remote_block(
+        &self,
+        block_view: &crate::node::BlockView,
+    ) -> Result<RemoteBlockOutcome, P2pError> {
         // Known-block short-circuit: compute the header hash from the BlockView header
-        // first. If we already have this block persisted (by hash, not height index),
-        // return Ok without re-validation, misbehaviour scoring, or re-gossip.
+        // first. A block we already have is not re-validated, scored or re-gossiped, and
+        // it is NOT reported as "applied" (it may be a side-chain block). A block we
+        // already found invalid is an error.
         let header_hash = block_view.header.hash()?;
-        if self
-            .node
-            .storage()
-            .get_block_by_hash_direct(&header_hash)?
-            .is_some()
-        {
+        let storage = self.node.storage();
+        if storage.is_known_invalid(&header_hash)? {
+            return Err(P2pError::Node(NodeError::Storage(
+                crate::storage::StorageError::KnownInvalidBlock(header_hash),
+            )));
+        }
+        if storage.get_block_by_hash_direct(&header_hash)?.is_some() {
+            let active = storage.active_height_of(&header_hash)?.is_some();
             eprintln!(
-                "p2p: accept_remote_block height={} hash={} already known — skipping (no score, no gossip)",
+                "p2p: accept_remote_block height={} hash={} already known ({}) — skipping (no score, no gossip)",
                 block_view.header.height,
-                hex::encode(header_hash)
+                hex::encode(header_hash),
+                if active { "active chain" } else { "side chain" }
             );
-            return Ok(());
+            return Ok(RemoteBlockOutcome::AlreadyKnown { active });
         }
 
         let chain_id = match self.node.storage().chain_id()? {
@@ -1459,9 +1535,21 @@ impl P2pServer {
         };
         let block = block_view_to_block(block_view, chain_id)?;
         let block_hash = block.hash();
-        self.node.accept_p2p_block(&block)?;
+        let acceptance = self.node.accept_p2p_block(&block)?;
+        // A real reorg undoes at least one block; a plain tip extension undoes none.
+        let reorged = match &acceptance {
+            crate::storage::BlockAcceptance::AlreadyKnown { reorg }
+            | crate::storage::BlockAcceptance::Stored { reorg } => reorg
+                .as_ref()
+                .is_some_and(|r| !r.undone_blocks.is_empty()),
+        };
+        let active = self.node.storage().active_height_of(&block_hash)?.is_some();
         self.gossip_block(&block_hash)?;
-        Ok(())
+        Ok(if active {
+            RemoteBlockOutcome::Applied { reorged }
+        } else {
+            RemoteBlockOutcome::StoredSideChain
+        })
     }
 
     /// Gossip a `BlockAnnounce` for `hash` to all connected peers.
@@ -1653,16 +1741,41 @@ fn build_locator(storage: &crate::storage::ChainStorage) -> Result<Vec<String>, 
     Ok(locator)
 }
 
+/// Put `first` at the front of `locator` (if given and not already present), keeping
+/// the result within [`MAX_LOCATOR_ENTRIES`] and keeping the last entry (genesis).
+fn prepend_to_locator(mut locator: Vec<String>, first: Option<[u8; 32]>) -> Vec<String> {
+    let Some(first) = first else {
+        return locator;
+    };
+    let first = hex::encode(first);
+    locator.retain(|h| h != &first);
+    locator.insert(0, first);
+    while locator.len() > MAX_LOCATOR_ENTRIES {
+        // Drop the second-to-last entry; the last one is genesis.
+        let idx = locator.len() - 2;
+        locator.remove(idx);
+    }
+    locator
+}
+
 /// Send a `GetBlocks` message with a locator built from the local active chain.
 /// Falls back to `after_hash` (tip hash) for old peers / empty chains.
+/// `continue_from` (batch chaining) is put first in the locator: the hash of the last
+/// block the peer sent, so the peer continues right after it.
 fn send_get_blocks_with_locator(
     server: &Arc<P2pServer>,
     peer: &Arc<Peer>,
     after_hash: &str,
+    continue_from: Option<[u8; 32]>,
 ) -> Result<(), P2pError> {
     let storage = server.node.storage();
+    // We are asking for up to a full batch: those replies must not trip the rate limit.
+    peer.rate_limit
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .grant_solicited(MAX_BLOCKS_PER_RESPONSE as u32);
     let locator = match build_locator(storage) {
-        Ok(l) if !l.is_empty() => l,
+        Ok(l) if !l.is_empty() => prepend_to_locator(l, continue_from),
         _ => {
             // Empty chain or builder failure: use the legacy after_hash path.
             return P2pServer::send_message(
@@ -3928,7 +4041,7 @@ mod tests {
             .expect("bob dials alice");
         }
         // Wait for both tips to converge on the expected tip.
-        for _ in 0..100 {
+        for _ in 0..900 {
             let a_tip = alice.storage().tip().unwrap().unwrap();
             let b_tip = bob.storage().tip().unwrap().unwrap();
             if a_tip.hash == expected_tip_hash && b_tip.hash == expected_tip_hash {
@@ -4399,5 +4512,115 @@ mod tests {
         assert!(result.is_err(), "empty node rejects non-genesis block");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Like `mine_n_blocks_on_storage` but with 30 s block spacing, so difficulty stays
+    /// flat and thousands of devnet blocks stay cheap to mine.
+    fn mine_n_spaced_blocks(
+        storage: &crate::storage::ChainStorage,
+        start_height: u64,
+        prev_hash: [u8; 32],
+        count: u64,
+        address: &str,
+        chain_id: [u8; 32],
+    ) -> [u8; 32] {
+        let mut prev = prev_hash;
+        for height in (start_height..).take(count as usize) {
+            let req = storage.next_block_requirements().unwrap().unwrap();
+            let timestamp = 1_700_000_000 + 30 * height;
+            let coinbase = Transaction {
+                version: 1,
+                chain_id,
+                inputs: vec![],
+                outputs: vec![TxOutput {
+                    value: block_subsidy(height),
+                    address: address.to_string(),
+                    unlock_height: 0,
+                }],
+            };
+            let mut block = Block::new(
+                1, height, prev, timestamp, req.target_for(timestamp), 0, vec![coinbase],
+            );
+            assert!(grind_nonce(&mut block.header, 0, 10_000_000), "devnet PoW is trivial");
+            storage.apply_block_at(&block, timestamp).expect("apply spaced block");
+            prev = block.hash();
+        }
+        prev
+    }
+
+    /// Batch chaining puts the last received block first, keeps genesis last and the cap.
+    #[test]
+    fn prepend_to_locator_keeps_cap_and_genesis() {
+        let full: Vec<String> = (0..MAX_LOCATOR_ENTRIES).map(|i| format!("{i:064x}")).collect();
+        let genesis = full.last().unwrap().clone();
+        let first = [0xabu8; 32];
+        let out = prepend_to_locator(full.clone(), Some(first));
+        assert_eq!(out.len(), MAX_LOCATOR_ENTRIES);
+        assert_eq!(out[0], hex::encode(first));
+        assert_eq!(out.last().unwrap(), &genesis);
+        assert_eq!(prepend_to_locator(full.clone(), None), full);
+        // Already present: moved to the front, not duplicated.
+        let mut short = vec!["aa".repeat(32), "bb".repeat(32)];
+        short = prepend_to_locator(short, Some([0xbb; 32]));
+        assert_eq!(short, vec!["bb".repeat(32), "aa".repeat(32)]);
+    }
+
+    /// Replies we asked for (a GetBlocks batch) never trip the per-peer rate limit.
+    #[test]
+    fn solicited_batch_does_not_trip_rate_limit() {
+        let mut bucket = TokenBucket::new();
+        bucket.grant_solicited(MAX_BLOCKS_PER_RESPONSE as u32);
+        // A full burst of our own requested blocks plus a full burst of anything else.
+        for i in 0..(MAX_BLOCKS_PER_RESPONSE + MESSAGE_BURST as usize) {
+            assert!(bucket.try_consume(), "message {i} allowed");
+        }
+        // Credit is capped.
+        let mut capped = TokenBucket::new();
+        for _ in 0..10 {
+            capped.grant_solicited(MAX_BLOCKS_PER_RESPONSE as u32);
+        }
+        assert_eq!(capped.solicited, MAX_SOLICITED_CREDIT);
+    }
+
+    /// Regression: a long COMMON chain (> one batch below the locator's
+    /// first match) plus a fork longer than the dense part of the locator. Before the
+    /// fix, the dialer re-requested from its own tip after every batch, the peer
+    /// resent the same 500 already-known blocks forever and the rate limit dropped it.
+    #[test]
+    fn fork_behind_long_common_chain_converges() {
+        let pair = Pair::new();
+        let chain_id = pair.alice.storage().chain_id().unwrap().unwrap();
+        let keypairs = crate::node::devnet_founder_keypairs();
+        let miner_addr = &keypairs[0].0;
+        let genesis_hash = pair.alice.storage().tip().unwrap().unwrap().hash;
+
+        // Common chain of 1,100 blocks on both nodes.
+        let common_a = mine_n_spaced_blocks(
+            pair.alice.storage(), 1, genesis_hash, 1_100, miner_addr, chain_id,
+        );
+        let common_b = mine_n_spaced_blocks(
+            pair.bob.storage(), 1, genesis_hash, 1_100, miner_addr, chain_id,
+        );
+        assert_eq!(common_a, common_b);
+        // Alice forks by 520 blocks: her locator jumps from tip-519 (still on her fork)
+        // to tip-1031, which is 511 blocks below the fork point (> one batch).
+        let alice_tip = mine_n_spaced_blocks(
+            pair.alice.storage(), 1_101, common_a, 520, miner_addr, chain_id,
+        );
+        let other = &keypairs[1].0;
+        let bob_tip = mine_n_spaced_blocks(
+            pair.bob.storage(), 1_101, common_b, 540, other, chain_id,
+        );
+        assert_ne!(alice_tip, bob_tip);
+
+        sync_two_nodes_and_check(
+            Arc::clone(&pair.alice),
+            Arc::clone(&pair.bob),
+            bob_tip,
+            1_640,
+            19721,
+            19722,
+            true,
+        );
     }
 }
