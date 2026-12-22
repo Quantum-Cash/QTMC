@@ -48,6 +48,9 @@ const MAX_BLOCKS_PER_RESPONSE: usize = 500;
 /// More than this is malformed and the peer is scored.
 const MAX_LOCATOR_ENTRIES: usize = 64;
 
+/// A `GetBlocks` batch with no block for this long no longer holds back new requests.
+const BATCH_STALL_SECS: u64 = 15;
+
 // -----------------------------------------------------------------------------
 // Redial exponential backoff
 // -----------------------------------------------------------------------------
@@ -161,6 +164,13 @@ const SCORE_INVALID_BLOCK: u32 = 50;
 /// (bad signature, wrong chain_id, oversize transaction).
 const SCORE_INVALID_TRANSACTION: u32 = 50;
 
+
+/// Who hears about a new block received from a peer.
+enum BlockRelay<'a> {
+    All,
+    AllExcept(&'a Arc<Peer>),
+    Nobody,
+}
 
 /// What happened to a block received from a peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -304,6 +314,10 @@ struct TokenBucket {
     /// spent before regular tokens, so a peer answering our own request is never
     /// rate-limited for it. Capped at [`MAX_SOLICITED_CREDIT`].
     solicited: u32,
+    /// `BlockAnnounce` echoes we expect: one per block served to this peer. Nodes up to
+    /// v0.1.4 announce every block they apply back to the peer that sent it, so a fast
+    /// initial sync would otherwise trip the limit. Capped at [`MAX_SOLICITED_CREDIT`].
+    expected_echoes: u32,
 }
 
 /// Upper bound on outstanding solicited-message credit (two full batches).
@@ -315,7 +329,22 @@ impl TokenBucket {
             tokens: MESSAGE_BURST as f64,
             last_refill: Instant::now(),
             solicited: 0,
+            expected_echoes: 0,
         }
+    }
+
+    /// Credit the announcement a peer may echo for one block we just served to it.
+    fn expect_echo(&mut self) {
+        self.expected_echoes = self.expected_echoes.saturating_add(1).min(MAX_SOLICITED_CREDIT);
+    }
+
+    /// Spend one expected echo. Returns `false` if none is outstanding.
+    fn try_consume_echo(&mut self) -> bool {
+        if self.expected_echoes == 0 {
+            return false;
+        }
+        self.expected_echoes -= 1;
+        true
     }
 
     /// Credit `n` messages we just requested from this peer.
@@ -587,7 +616,7 @@ impl P2pServer {
             "p2p: announcing mined block height={} hash={} txs={} to {peer_count} peer(s)",
             block_view.header.height, block_view.hash, block_view.tx_count
         );
-        self.gossip_block(&block_hash)?;
+        self.gossip_block(&block_hash, None)?;
         Ok(())
     }
 
@@ -844,19 +873,13 @@ impl P2pServer {
         // Phase 3: message loop (gated behind the completed handshake).
         let mut buf: Vec<u8> = Vec::new();
         let mut blocks_in_batch: u32 = 0;
+        // The peer's latest known height (handshake, then its announcements). Blocks below
+        // it are catch-up blocks and are not announced onwards.
+        let mut peer_height = handshake.peer_best_height;
+        // Height of the last block of a `GetBlocks` batch still arriving, with the time of
+        // the last progress.
+        let mut batch_progress: Option<(u64, Instant)> = None;
         loop {
-            // Per-peer token-bucket rate limit: disconnect on exceed.
-            {
-                let mut bucket = peer
-                    .rate_limit
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if !bucket.try_consume() {
-                    Self::record_misbehaviour(&peer, SCORE_RATE_LIMIT, &server, peer_addr);
-                    eprintln!("p2p: peer {peer_addr} rate-limit exceeded, disconnecting");
-                    return Err(P2pError::RateLimited);
-                }
-            }
             let msg = match Self::read_message(&peer.read_stream, &mut buf) {
                 Ok(Some(m)) => m,
                 Ok(None) => return Ok(()), // Peer disconnected cleanly.
@@ -872,16 +895,35 @@ impl P2pServer {
                     return Err(e);
                 }
             };
+            // Per-peer token-bucket rate limit: disconnect on exceed.
+            if !Self::charge_message(&server, &peer, &msg)? {
+                Self::record_misbehaviour(&peer, SCORE_RATE_LIMIT, &server, peer_addr);
+                eprintln!("p2p: peer {peer_addr} rate-limit exceeded, disconnecting");
+                return Err(P2pError::RateLimited);
+            }
             match msg {
                 P2pMessage::Version { .. } | P2pMessage::VerAck => {
                     // Duplicate handshake messages after completion are ignored.
                 }
-                P2pMessage::BlockAnnounce { hash, .. } => {
+                P2pMessage::BlockAnnounce { hash, header } => {
+                    peer_height = header.height;
                     // If we don't have this block, request it from the peer.
                     let hash_bytes = hex::decode(&hash)
                         .map_err(|e| P2pError::Json(SerdeError::custom(e.to_string())))?
                         .try_into()
                         .map_err(|_| P2pError::Json(SerdeError::custom("bad block hash")))?;
+                    // Mid-sync: the announced block is beyond the batch still arriving, so
+                    // that batch will be full and batch chaining gets us there. Asking again
+                    // now would only make the peer send the same blocks twice.
+                    let beyond_batch = batch_progress.is_some_and(|(last_height, at)| {
+                        let left = (MAX_BLOCKS_PER_RESPONSE as u64)
+                            .saturating_sub(u64::from(blocks_in_batch));
+                        at.elapsed() < Duration::from_secs(BATCH_STALL_SECS)
+                            && header.height > last_height.saturating_add(left)
+                    });
+                    if beyond_batch {
+                        continue;
+                    }
                     if server.node.storage().get_block_by_hash(&hash_bytes)?.is_none() {
                         eprintln!(
                             "p2p: BlockAnnounce for {} from peer — requesting blocks after our tip",
@@ -982,18 +1024,26 @@ impl P2pServer {
                                 block: crate::node::BlockView::from_block(&block),
                             },
                         )?;
+                        peer.rate_limit
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .expect_echo();
                         height += 1;
                         sent += 1;
                     }
                     eprintln!("p2p: sent {sent} block(s) in response to GetBlocks");
-                    blocks_in_batch = 0;
                 }
                 P2pMessage::Block { block } => {
                     eprintln!(
                         "p2p: received Block height={} hash={} from peer — applying",
                         block.header.height, block.hash
                     );
-                    match server.accept_remote_block(&block) {
+                    let relay = if block.header.height >= peer_height {
+                        BlockRelay::AllExcept(&peer)
+                    } else {
+                        BlockRelay::Nobody
+                    };
+                    match server.accept_block_from(&block, relay) {
                         Err(e) if e.is_finality_refusal() => {
                             // A valid block on a branch forking below our finalized
                             // height: not misbehaviour (the peer may be on the other side
@@ -1027,6 +1077,7 @@ impl P2pServer {
                         ),
                     }
                     blocks_in_batch += 1;
+                    batch_progress = Some((block.header.height, Instant::now()));
                     // Batch chaining: if the sender filled a full batch, request the
                     // next batch. The locator starts with the LAST BLOCK THE PEER SENT
                     // (not only our tip): when our active chain is a fork the peer does
@@ -1146,6 +1197,24 @@ impl P2pServer {
                 }
             }
         }
+    }
+
+    /// Charge one received message to the peer's rate limit. An announcement of a block we
+    /// already have is paid from the echoes expected for blocks we served, if any.
+    fn charge_message(server: &P2pServer, peer: &Peer, msg: &P2pMessage) -> Result<bool, P2pError> {
+        let mut bucket = peer.rate_limit.lock().unwrap_or_else(|e| e.into_inner());
+        if let P2pMessage::BlockAnnounce { hash, .. } = msg {
+            if bucket.expected_echoes > 0 {
+                let known = match hash_from_hex(hash) {
+                    Ok(h) => server.node.storage().active_height_of(&h)?.is_some(),
+                    Err(_) => false,
+                };
+                if known && bucket.try_consume_echo() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(bucket.try_consume())
     }
 
     /// Perform the Version/VerAck handshake on `peer`.
@@ -1508,6 +1577,16 @@ impl P2pServer {
         &self,
         block_view: &crate::node::BlockView,
     ) -> Result<RemoteBlockOutcome, P2pError> {
+        self.accept_block_from(block_view, BlockRelay::All)
+    }
+
+    /// [`Self::accept_remote_block`] with a choice of who hears about a new block. The
+    /// sender never needs its own block announced back, and catch-up blocks are not news.
+    fn accept_block_from(
+        &self,
+        block_view: &crate::node::BlockView,
+        relay: BlockRelay<'_>,
+    ) -> Result<RemoteBlockOutcome, P2pError> {
         // Known-block short-circuit: compute the header hash from the BlockView header
         // first. A block we already have is not re-validated, scored or re-gossiped, and
         // it is NOT reported as "applied" (it may be a side-chain block). A block we
@@ -1581,7 +1660,11 @@ impl P2pServer {
                 .is_some_and(|r| !r.undone_blocks.is_empty()),
         };
         let active = self.node.storage().active_height_of(&block_hash)?.is_some();
-        self.gossip_block(&block_hash)?;
+        match relay {
+            BlockRelay::All => self.gossip_block(&block_hash, None)?,
+            BlockRelay::AllExcept(sender) => self.gossip_block(&block_hash, Some(sender))?,
+            BlockRelay::Nobody => {}
+        }
         Ok(if active {
             RemoteBlockOutcome::Applied { reorged }
         } else {
@@ -1589,8 +1672,8 @@ impl P2pServer {
         })
     }
 
-    /// Gossip a `BlockAnnounce` for `hash` to all connected peers.
-    fn gossip_block(&self, hash: &[u8; 32]) -> Result<(), P2pError> {
+    /// Gossip a `BlockAnnounce` for `hash` to all connected peers except `sender`.
+    fn gossip_block(&self, hash: &[u8; 32], sender: Option<&Arc<Peer>>) -> Result<(), P2pError> {
         let block = self
             .node
             .storage()
@@ -1606,8 +1689,12 @@ impl P2pServer {
             header: view.header,
         };
         let peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
-        let peer_count = peers.len();
+        let mut peer_count = 0;
         for peer in peers.iter() {
+            if sender.is_some_and(|s| Arc::ptr_eq(s, peer)) {
+                continue;
+            }
+            peer_count += 1;
             let _ = Self::send_message(&peer.write_stream, &msg);
         }
         drop(peers);
@@ -4617,6 +4704,151 @@ mod tests {
             capped.grant_solicited(MAX_BLOCKS_PER_RESPONSE as u32);
         }
         assert_eq!(capped.solicited, MAX_SOLICITED_CREDIT);
+    }
+
+    /// Slow first sync: nodes up to v0.1.4 echo a `BlockAnnounce` for every
+    /// block we serve. A full batch of echoes on top of a full burst must not disconnect
+    /// them, while announcements without a served block still pay the normal rate.
+    #[test]
+    fn echoed_announcements_of_served_blocks_do_not_trip_rate_limit() {
+        let pair = Pair::new();
+        let storage = pair.alice.storage();
+        let chain_id = storage.chain_id().unwrap().unwrap();
+        let genesis_hash = storage.tip().unwrap().unwrap().hash;
+        let miner = crate::node::devnet_founder_keypairs()[0].0.clone();
+        mine_n_spaced_blocks(storage, 1, genesis_hash, 500, &miner, chain_id);
+        let server = Arc::new(
+            P2pServer::start("127.0.0.1:0".parse().unwrap(), Arc::clone(&pair.alice), vec![])
+                .expect("alice server"),
+        );
+        let addr = server.local_addr().unwrap();
+        let acc = Arc::clone(&server);
+        let h = thread::spawn(move || { let _ = P2pServer::accept_loop(acc); });
+
+        let genesis = hex::encode(genesis_hash);
+        let mut conn = TcpStream::connect(addr).expect("connect");
+        complete_inbound_handshake(&mut conn, &hex::encode(chain_id), &genesis);
+        send_raw(&mut conn, &P2pMessage::GetBlocks {
+            after_hash: genesis,
+            max_count: 500,
+            locator: Vec::new(),
+        });
+        let mut echoes = Vec::new();
+        for _ in 0..500 {
+            let P2pMessage::Block { block } = read_raw(&mut conn) else { panic!("expected Block") };
+            echoes.push(P2pMessage::BlockAnnounce { hash: block.hash.clone(), header: block.header });
+        }
+        // 900 announcements at once: 500 expected echoes + 400 from the normal burst.
+        for msg in echoes.iter().chain(echoes.iter().take(400)) {
+            send_raw(&mut conn, msg);
+        }
+        // Still connected and serving.
+        send_raw(&mut conn, &P2pMessage::GetBlocks {
+            after_hash: "00".repeat(32),
+            max_count: 1,
+            locator: Vec::new(),
+        });
+        assert!(matches!(read_raw(&mut conn), P2pMessage::Block { .. }));
+
+        // Unlimited announcements are still cut off.
+        for msg in echoes.iter().cycle().take(5_000) {
+            send_raw_best_effort(&mut conn, msg);
+        }
+        let mut buf = [0u8; 1];
+        assert_eq!(conn.read(&mut buf).unwrap_or(0), 0, "flood is disconnected");
+
+        server.stop();
+        let _ = h.join();
+    }
+
+    /// A syncing node sends nothing back per block: the peer only sees `GetBlocks`. An
+    /// announcement far beyond the batch in flight does not trigger a duplicate request.
+    #[test]
+    fn syncing_node_does_not_echo_blocks_or_request_twice() {
+        let pair = Pair::new();
+        let chain_id = pair.alice.storage().chain_id().unwrap().unwrap();
+        let genesis_hash = pair.alice.storage().tip().unwrap().unwrap().hash;
+        let miner = crate::node::devnet_founder_keypairs()[0].0.clone();
+        mine_n_spaced_blocks(pair.alice.storage(), 1, genesis_hash, 500, &miner, chain_id);
+        let server = Arc::new(
+            P2pServer::start("127.0.0.1:0".parse().unwrap(), Arc::clone(&pair.bob), vec![])
+                .expect("bob server"),
+        );
+        let addr = server.local_addr().unwrap();
+        let acc = Arc::clone(&server);
+        let h = thread::spawn(move || { let _ = P2pServer::accept_loop(acc); });
+
+        // We play a seed at height 2,000; Bob syncs from us.
+        let mut conn = TcpStream::connect(addr).expect("connect");
+        send_raw(&mut conn, &make_version_msg(
+            2_000, "devnet", &hex::encode(genesis_hash), &hex::encode(chain_id), "test-agent",
+        ));
+        let _ = read_raw(&mut conn); // Version
+        let _ = read_raw(&mut conn); // VerAck
+        send_raw(&mut conn, &P2pMessage::VerAck);
+        assert!(matches!(read_raw(&mut conn), P2pMessage::GetBlocks { .. }));
+
+        let view = |height: u64| crate::node::BlockView::from_block(
+            &pair.alice.storage().get_block_by_height(height).unwrap().unwrap(),
+        );
+        for height in 1..=500 {
+            send_raw(&mut conn, &P2pMessage::Block { block: view(height) });
+            if height == 250 {
+                let mut header = view(500).header;
+                header.height = 2_001;
+                send_raw(&mut conn, &P2pMessage::BlockAnnounce { hash: "ab".repeat(32), header });
+            }
+        }
+        // The very next message is the chained request, sent after block 500.
+        let P2pMessage::GetBlocks { locator, .. } = read_raw(&mut conn) else {
+            panic!("expected only a chained GetBlocks");
+        };
+        assert_eq!(locator[0], view(500).hash);
+
+        server.stop();
+        let _ = h.join();
+    }
+
+    /// A new tip block is announced to other peers but not back to the peer that sent it.
+    #[test]
+    fn new_tip_is_announced_to_everyone_but_its_sender() {
+        let pair = Pair::new();
+        let chain_id = pair.alice.storage().chain_id().unwrap().unwrap();
+        let genesis_hash = pair.alice.storage().tip().unwrap().unwrap().hash;
+        let miner = crate::node::devnet_founder_keypairs()[0].0.clone();
+        mine_n_spaced_blocks(pair.alice.storage(), 1, genesis_hash, 1, &miner, chain_id);
+        let block = crate::node::BlockView::from_block(
+            &pair.alice.storage().get_block_by_height(1).unwrap().unwrap(),
+        );
+        let server = Arc::new(
+            P2pServer::start("127.0.0.1:0".parse().unwrap(), Arc::clone(&pair.bob), vec![])
+                .expect("bob server"),
+        );
+        let addr = server.local_addr().unwrap();
+        let acc = Arc::clone(&server);
+        let h = thread::spawn(move || { let _ = P2pServer::accept_loop(acc); });
+        let (cid, gen) = (hex::encode(chain_id), hex::encode(genesis_hash));
+        let mut sender = TcpStream::connect(addr).expect("sender connects");
+        complete_inbound_handshake(&mut sender, &cid, &gen);
+        let mut other = TcpStream::connect(addr).expect("other connects");
+        complete_inbound_handshake(&mut other, &cid, &gen);
+        thread::sleep(Duration::from_millis(200)); // both admitted to gossip
+
+        send_raw(&mut sender, &P2pMessage::Block { block: block.clone() });
+        let P2pMessage::BlockAnnounce { hash, .. } = read_raw(&mut other) else {
+            panic!("expected BlockAnnounce");
+        };
+        assert_eq!(hash, block.hash);
+        // The sender's next message is the answer to its own request, not an echo.
+        send_raw(&mut sender, &P2pMessage::GetBlocks {
+            after_hash: "00".repeat(32),
+            max_count: 1,
+            locator: Vec::new(),
+        });
+        assert!(matches!(read_raw(&mut sender), P2pMessage::Block { .. }));
+
+        server.stop();
+        let _ = h.join();
     }
 
     /// Regression: a long COMMON chain (> one batch below the locator's

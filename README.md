@@ -70,6 +70,15 @@ Use one or more as `--peer`. More seeds will be added here as the network grows.
 
 ### Upgrading
 
+**v0.1.5 (recommended for new and syncing nodes).** Fixes a slow first sync. A new node announced
+every block it applied back to the node that had just sent it. On a fast machine this hit the peer's
+rate limit: the peer disconnected after several hundred blocks, and the wait before reconnecting grew
+to 5 minutes, so the sync looked stuck. Nodes no longer announce a block back to its sender or
+announce old blocks while catching up, they no longer request the same blocks twice during a sync,
+and they accept these announcements from older versions. If your node still waits between batches,
+restart it once and keep your data directory. No consensus rule, block, transaction or P2P message
+format changed: rebuild and restart on your existing data directory.
+
 **v0.1.4 (recommended for every node, especially miners).** Adds finality: a node never switches to
 a chain that would undo more than **100 blocks** (about 50 minutes) of its own chain. A miner who
 mines in secret and publishes a longer chain later can no longer rewrite more than the last 100
