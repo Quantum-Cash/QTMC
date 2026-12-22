@@ -4,6 +4,9 @@
 //! All arithmetic is integer-only and deterministic. Targets are 256-bit
 //! big-endian byte arrays; a block is valid when `pow_hash <= target`.
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::OnceLock;
+
 use crate::{BlockHeader, TARGET_BLOCK_TIME_SECS};
 
 /// 256-bit big-endian proof-of-work target.
@@ -198,15 +201,156 @@ pub fn difficulty_from_target(target: &Target) -> f64 {
 /// Grind `header.nonce` from `start_nonce` for up to `max_iters` attempts.
 /// Returns true (with `header.nonce` set) once the PoW hash meets `header.target`.
 pub fn grind_nonce(header: &mut BlockHeader, start_nonce: u64, max_iters: u64) -> bool {
-    let mut nonce = start_nonce;
-    for _ in 0..max_iters {
-        header.nonce = nonce;
-        if meets_target(&header.pow_hash(), &header.target) {
-            return true;
+    match NonceGrinder::new(header).grind(start_nonce, max_iters) {
+        Some(nonce) => {
+            header.nonce = nonce;
+            true
         }
-        nonce = nonce.wrapping_add(1);
+        None => false,
     }
-    false
+}
+
+/// Mining-only fast path for [`BlockHeader::pow_hash`]. Block validation never uses it.
+///
+/// The PoW preimage is 135 bytes, one less than the 136-byte SHA3-256 rate, so each hash is
+/// exactly one Keccak-f[1600] permutation of a padded block in which only the 8 nonce bytes
+/// (offsets 127..135) change. The rest of the block is absorbed once, in [`Self::new`].
+#[derive(Clone)]
+pub struct NonceGrinder {
+    header: BlockHeader,
+    /// Keccak state after absorbing the padded preimage with a zero nonce.
+    base: [u64; 25],
+    /// Most significant 64 bits of the target: rejects almost every hash with one compare.
+    target_hi: u64,
+}
+
+impl NonceGrinder {
+    pub fn new(header: &BlockHeader) -> Self {
+        const RATE: usize = 136;
+        let mut block = Vec::with_capacity(RATE);
+        block.extend_from_slice(b"QTMC_POW_V1");
+        block.extend_from_slice(&header.version.to_le_bytes());
+        block.extend_from_slice(&header.height.to_le_bytes());
+        block.extend_from_slice(&header.prev_hash);
+        block.extend_from_slice(&header.merkle_root);
+        block.extend_from_slice(&header.timestamp.to_le_bytes());
+        block.extend_from_slice(&header.target);
+        block.extend_from_slice(&[0u8; 8]);
+        // SHA3 domain bits (0x06) and the final padding bit (0x80) share the last byte.
+        block.push(0x86);
+        assert_eq!(block.len(), RATE, "PoW preimage must fill exactly one SHA3-256 block");
+
+        let mut base = [0u64; 25];
+        for (lane, bytes) in base.iter_mut().zip(block.chunks_exact(8)) {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(bytes);
+            *lane = u64::from_le_bytes(b);
+        }
+        let mut hi = [0u8; 8];
+        hi.copy_from_slice(&header.target[..8]);
+        Self { header: header.clone(), base, target_hi: u64::from_be_bytes(hi) }
+    }
+
+    /// Keccak state after the permutation; the first four lanes are the PoW hash.
+    #[inline(always)]
+    fn permuted(&self, nonce: u64) -> [u64; 25] {
+        let mut state = self.base;
+        // Byte 127 ends lane 15; bytes 128..135 are the low seven bytes of lane 16.
+        state[15] ^= nonce << 56;
+        state[16] ^= nonce >> 8;
+        keccak::f1600(&mut state);
+        state
+    }
+
+    /// PoW hash for `nonce`; equal to [`BlockHeader::pow_hash`] with that nonce.
+    pub fn hash(&self, nonce: u64) -> [u8; 32] {
+        let state = self.permuted(nonce);
+        let mut out = [0u8; 32];
+        for (bytes, lane) in out.chunks_exact_mut(8).zip(state) {
+            bytes.copy_from_slice(&lane.to_le_bytes());
+        }
+        out
+    }
+
+    /// First nonce in `start_nonce..start_nonce + max_iters` (wrapping) that meets the target.
+    /// A hit is confirmed with the consensus hash before it is returned.
+    pub fn grind(&self, start_nonce: u64, max_iters: u64) -> Option<u64> {
+        let mut nonce = start_nonce;
+        for _ in 0..max_iters {
+            if self.permuted(nonce)[0].swap_bytes() <= self.target_hi {
+                let mut header = self.header.clone();
+                header.nonce = nonce;
+                if meets_target(&header.pow_hash(), &header.target) {
+                    return Some(nonce);
+                }
+            }
+            nonce = nonce.wrapping_add(1);
+        }
+        None
+    }
+}
+
+/// Search nonces from 0 on `threads` threads (the calling thread is one of them) until one
+/// meets the target or `should_stop` returns `Ok(true)` or an error.
+///
+/// Threads take disjoint chunks of `chunk` nonces from a shared counter, so no nonce is tried
+/// twice. Only the calling thread runs `should_stop`, once after each of its chunks; the others
+/// stop at the end of their current chunk. All threads have ended when this returns. `hashes`
+/// is increased by the number of hashes tried.
+pub fn grind_parallel<E>(
+    header: &BlockHeader,
+    threads: usize,
+    chunk: u64,
+    hashes: &AtomicU64,
+    mut should_stop: impl FnMut() -> Result<bool, E>,
+) -> Result<Option<u64>, E> {
+    let grinder = NonceGrinder::new(header);
+    let next_chunk = AtomicU64::new(0);
+    let done = AtomicBool::new(false);
+    let winner: OnceLock<u64> = OnceLock::new();
+
+    // Tries one chunk. Returns false once the search is over.
+    let work = || {
+        if done.load(Ordering::Relaxed) {
+            return false;
+        }
+        let start = next_chunk.fetch_add(1, Ordering::Relaxed).wrapping_mul(chunk);
+        let found = grinder.grind(start, chunk);
+        let tried = found.map_or(chunk, |nonce| nonce.wrapping_sub(start) + 1);
+        hashes.fetch_add(tried, Ordering::Relaxed);
+        if let Some(nonce) = found {
+            // If two threads win at once, either nonce is valid; keep the first.
+            let _ = winner.set(nonce);
+            done.store(true, Ordering::Relaxed);
+        }
+        found.is_none()
+    };
+
+    let outcome = std::thread::scope(|scope| {
+        for i in 1..threads {
+            let spawned = std::thread::Builder::new()
+                .name(format!("miner-{i}"))
+                .spawn_scoped(scope, || while work() {});
+            if let Err(err) = spawned {
+                // Out of threads: keep mining with the ones that did start.
+                eprintln!("miner: could not start thread {i}: {err}");
+                break;
+            }
+        }
+        let outcome = loop {
+            if !work() {
+                break Ok(());
+            }
+            match should_stop() {
+                Ok(false) => {}
+                Ok(true) => break Ok(()),
+                Err(err) => break Err(err),
+            }
+        };
+        done.store(true, Ordering::Relaxed);
+        outcome
+    });
+    outcome.map(|()| winner.get().copied())
 }
 
 #[cfg(test)]
@@ -257,6 +401,115 @@ mod tests {
         h = [0u8; 32];
         h[0] = 1;
         assert!(!meets_target(&h, &target));
+    }
+
+    /// A header whose fields all differ per `seed`, so a misplaced preimage byte shows up.
+    fn varied_header(seed: u8, target: Target) -> BlockHeader {
+        let bytes = |start: u8| std::array::from_fn(|i| start.wrapping_add((i as u8).wrapping_mul(37)));
+        BlockHeader {
+            version: 0x0403_0201 ^ u32::from(seed),
+            height: 0x1122_3344_5566_7788 ^ u64::from(seed),
+            prev_hash: bytes(seed),
+            merkle_root: bytes(seed.wrapping_add(101)),
+            timestamp: 1_800_000_000 + u64::from(seed),
+            target,
+            nonce: 0,
+        }
+    }
+
+    #[test]
+    fn grinder_hash_equals_consensus_pow_hash() {
+        for seed in 0..64u8 {
+            let mut header = varied_header(seed, target_with_leading_zero_bits(u32::from(seed)));
+            // The nonce already in the header must not matter.
+            header.nonce = u64::from(seed) << 40;
+            let grinder = NonceGrinder::new(&header);
+            let mut nonces = vec![0, 1, 0xFF, 0x100, 0x0102_0304_0506_0708, u64::MAX - 1, u64::MAX];
+            nonces.extend((0..64).map(|bit| 1u64 << bit));
+            for nonce in nonces {
+                header.nonce = nonce;
+                assert_eq!(grinder.hash(nonce), header.pow_hash(), "seed {seed} nonce {nonce:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn grinder_finds_the_same_first_nonce_as_a_plain_search() {
+        // Includes targets with all of their first 64 bits set or clear around the fast compare.
+        let mut exact_hi = [0u8; 32];
+        exact_hi[1] = 0x40;
+        for target in [POW_LIMIT, target_with_leading_zero_bits(10), exact_hi] {
+            for seed in 0..8u8 {
+                let mut header = varied_header(seed, target);
+                let expected = (0u64..)
+                    .find(|n| {
+                        header.nonce = *n;
+                        meets_target(&header.pow_hash(), &target)
+                    })
+                    .expect("easy target");
+                let grinder = NonceGrinder::new(&header);
+                assert_eq!(grinder.grind(0, expected + 1), Some(expected));
+                assert_eq!(grinder.grind(0, expected), None, "limit is exclusive");
+                assert!(grind_nonce(&mut header, 0, expected + 1));
+                assert_eq!(header.nonce, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn grinder_rejects_a_hash_that_only_matches_in_the_first_64_bits() {
+        // Easy target, then raise the fast filter so every hash passes it: the full 256-bit
+        // consensus check must still decide.
+        let mut header = varied_header(3, target_with_leading_zero_bits(10));
+        let mut grinder = NonceGrinder::new(&header);
+        grinder.target_hi = u64::MAX;
+        let nonce = grinder.grind(0, 1_000_000).expect("found");
+        assert_eq!(Some(nonce), NonceGrinder::new(&header).grind(0, 1_000_000));
+        header.nonce = nonce;
+        assert!(meets_target(&header.pow_hash(), &header.target));
+    }
+
+    #[test]
+    fn parallel_grind_finds_a_valid_nonce_on_any_thread_count() {
+        for threads in [1usize, 2, 3, 8, 32] {
+            for seed in 0..10u8 {
+                let mut header = varied_header(seed, target_with_leading_zero_bits(12));
+                let hashes = AtomicU64::new(0);
+                let nonce = grind_parallel(&header, threads, 100, &hashes, || Ok::<_, ()>(false))
+                    .expect("no error")
+                    .expect("found");
+                header.nonce = nonce;
+                assert!(meets_target(&header.pow_hash(), &header.target));
+                if threads == 1 {
+                    // One thread searches in order, so it returns the first nonce and counts
+                    // exactly the hashes up to it.
+                    assert_eq!(NonceGrinder::new(&header).grind(0, u64::MAX), Some(nonce));
+                    assert_eq!(hashes.load(Ordering::Relaxed), nonce + 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_grind_stops_when_asked_and_counts_every_hash() {
+        let header = varied_header(1, [0u8; 32]); // no hash can meet this target
+        for threads in [1usize, 4] {
+            let hashes = AtomicU64::new(0);
+            let mut checks = 0u64;
+            let found = grind_parallel(&header, threads, 50, &hashes, || {
+                checks += 1;
+                Ok::<_, ()>(checks == 5)
+            });
+            assert_eq!(found, Ok(None));
+            assert_eq!(checks, 5, "checked once per chunk of the calling thread");
+            let tried = hashes.load(Ordering::Relaxed);
+            assert!(tried >= 5 * 50 && tried % 50 == 0, "whole chunks only, got {tried}");
+            if threads == 1 {
+                assert_eq!(tried, 5 * 50);
+            }
+            // An error from the check ends the search on every thread and is returned.
+            assert_eq!(grind_parallel(&header, threads, 50, &hashes, || Err("tip")), Err("tip"));
+        }
     }
 
     #[test]
@@ -386,6 +639,18 @@ mod tests {
         let secs = start.elapsed().as_secs_f64();
         let rate = iters as f64 / secs;
         println!("pow hashrate: {rate:.0} H/s per core");
+        // Whole-machine rate per thread count, about 2 s each.
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        for threads in 1..=cpus {
+            let hashes = AtomicU64::new(0);
+            let start = std::time::Instant::now();
+            let found = grind_parallel(&header, threads, 20_000, &hashes, || {
+                Ok::<_, ()>(start.elapsed().as_secs() >= 2)
+            });
+            assert_eq!(found, Ok(None));
+            let mhs = hashes.load(Ordering::Relaxed) as f64 / start.elapsed().as_secs_f64() / 1e6;
+            println!("{threads} thread(s): {mhs:.2} MH/s");
+        }
         for bits in [22u32, 23, 24] {
             println!(
                 "2^{bits} expected hashes = {:.1} s at that rate",

@@ -332,6 +332,11 @@ impl ChainStorage {
         if self.allow_deep_reorg.load(Ordering::SeqCst) {
             return Ok(false);
         }
+        self.is_recent_tip(tip)
+    }
+
+    /// Is the timestamp of `tip` within [`FINALITY_TIP_MAX_AGE_SECS`] of the current time?
+    pub fn is_recent_tip(&self, tip: &ChainTip) -> Result<bool, StorageError> {
         let Some(block) = self.get_block_by_height(tip.height)? else {
             return Ok(false);
         };

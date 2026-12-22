@@ -15,7 +15,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, Shutdown, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -308,6 +308,17 @@ struct Peer {
     /// Time the connection was established, used to decide whether a disconnect was
     /// a "healthy" (> 10 min) session that resets the outbound reconnect backoff.
     connected_at: Instant,
+    /// Latest height the peer told us about (handshake, then its announcements).
+    best_height: AtomicU64,
+}
+
+/// Why `--mine` is waiting instead of mining (see [`P2pServer::mining_hold`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MiningHold {
+    /// No peer has completed a handshake yet.
+    NoPeer,
+    /// A connected peer has a longer chain.
+    CatchingUp { our_height: u64, peer_height: u64 },
 }
 
 /// Token bucket for per-peer message rate limiting.
@@ -545,6 +556,7 @@ impl P2pServer {
                     score: Mutex::new(0),
                     rate_limit: Mutex::new(TokenBucket::new()),
                     connected_at: Instant::now(),
+                    best_height: AtomicU64::new(0),
                 });
                 {
                     let mut addrs = self
@@ -609,6 +621,36 @@ impl P2pServer {
                 let _ = server.clone().connect_configured_peers();
                 thread::sleep(Duration::from_secs(interval_secs));
             }
+        })
+    }
+
+    /// Should `--mine` wait before mining on the current tip?
+    ///
+    /// A new node that mined from an old tip would build its own chain at that tip's low
+    /// difficulty. Its own blocks are recent, so finality would apply to them, and after
+    /// [`crate::MAX_REORG_DEPTH`] of them the node would refuse the public chain for good.
+    /// So while the tip is older than the finality window, wait for a peer and catch up with
+    /// it first. Never waits when the tip is recent or when no `--peer` is configured.
+    pub fn mining_hold(&self) -> Result<Option<MiningHold>, P2pError> {
+        if self.configured_peers.is_empty() {
+            return Ok(None);
+        }
+        let storage = self.node.storage();
+        let tip = storage.tip()?;
+        if let Some(tip) = &tip {
+            if storage.is_recent_tip(tip)? {
+                return Ok(None);
+            }
+        }
+        let our_height = tip.map_or(0, |t| t.height);
+        let peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        let best = peers.iter().map(|p| p.best_height.load(Ordering::Relaxed)).max();
+        Ok(match best {
+            None => Some(MiningHold::NoPeer),
+            Some(peer_height) if peer_height > our_height => {
+                Some(MiningHold::CatchingUp { our_height, peer_height })
+            }
+            Some(_) => None,
         })
     }
 
@@ -808,6 +850,7 @@ impl P2pServer {
                         score: Mutex::new(0),
                         rate_limit: Mutex::new(TokenBucket::new()),
                         connected_at: Instant::now(),
+                        best_height: AtomicU64::new(0),
                     });
                     {
                         let mut addrs = self
@@ -866,6 +909,7 @@ impl P2pServer {
         let handshake = Self::perform_handshake(&server, &peer, is_dialer, peer_addr)?;
 
         // Phase 2: admit to gossip and, if the peer is ahead, initiate a sync.
+        peer.best_height.store(handshake.peer_best_height, Ordering::Relaxed);
         {
             let mut peers = server.peers.lock().unwrap_or_else(|e| e.into_inner());
             peers.push(Arc::clone(&peer));
@@ -920,6 +964,7 @@ impl P2pServer {
                 }
                 P2pMessage::BlockAnnounce { hash, header } => {
                     peer_height = header.height;
+                    peer.best_height.store(peer_height, Ordering::Relaxed);
                     // If we don't have this block, request it from the peer.
                     let hash_bytes = hex::decode(&hash)
                         .map_err(|e| P2pError::Json(SerdeError::custom(e.to_string())))?
@@ -3257,6 +3302,64 @@ mod tests {
         let _ = read_raw(conn); // server's Version
         let _ = read_raw(conn); // server's VerAck
         send_raw(conn, &P2pMessage::VerAck);
+    }
+
+    #[test]
+    fn mining_waits_for_sync_only_while_the_tip_is_old() {
+        let pair = Pair::new();
+        let chain_id = hex::encode(pair.alice.storage().chain_id().unwrap().unwrap());
+        let tip = pair.alice.storage().tip().unwrap().unwrap();
+        let genesis_hash = hex::encode(tip.hash);
+        let genesis_time =
+            pair.alice.storage().get_block_by_height(0).unwrap().unwrap().header.timestamp;
+        let window = crate::FINALITY_TIP_MAX_AGE_SECS;
+        let set_tip_age = |secs: u64| pair.alice.storage().set_clock_override(Some(genesis_time + secs));
+
+        // No --peer: a private chain mines at once, however old its tip is.
+        let solo = P2pServer::start(p2p_bind_addr(0), Arc::clone(&pair.alice), vec![]).unwrap();
+        set_tip_age(window + 1);
+        assert_eq!(solo.mining_hold().unwrap(), None);
+
+        // With --peer and an old tip: wait for a peer. A recent tip never waits (boundary).
+        let unreachable = PeerTarget::Addr(p2p_bind_addr(1));
+        let server = Arc::new(
+            P2pServer::start(p2p_bind_addr(0), Arc::clone(&pair.alice), vec![unreachable]).unwrap(),
+        );
+        assert_eq!(server.mining_hold().unwrap(), Some(MiningHold::NoPeer));
+        set_tip_age(window);
+        assert_eq!(server.mining_hold().unwrap(), None);
+        set_tip_age(window + 1);
+
+        let accept = Arc::clone(&server);
+        let handle = thread::spawn(move || { let _ = P2pServer::accept_loop(accept); });
+        let wait_for = |want: Option<MiningHold>| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while server.mining_hold().unwrap() != want && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(server.mining_hold().unwrap(), want);
+        };
+
+        // A peer at our height: nothing to sync, so mine (a chain that paused can restart).
+        let mut level = TcpStream::connect(server.local_addr().unwrap()).unwrap();
+        complete_inbound_handshake(&mut level, &chain_id, &genesis_hash);
+        wait_for(None);
+
+        // A peer with a longer chain: wait until we have caught up with it.
+        let mut ahead = TcpStream::connect(server.local_addr().unwrap()).unwrap();
+        send_raw(&mut ahead, &make_version_msg(500, "devnet", &genesis_hash, &chain_id, "test-agent"));
+        let _ = read_raw(&mut ahead);
+        let _ = read_raw(&mut ahead);
+        send_raw(&mut ahead, &P2pMessage::VerAck);
+        wait_for(Some(MiningHold::CatchingUp { our_height: 0, peer_height: 500 }));
+
+        // It leaves: only the peer at our height counts again.
+        drop(ahead);
+        wait_for(None);
+
+        server.stop();
+        drop(level);
+        let _ = handle.join();
     }
 
     /// Like [`send_raw`] but ignores write errors, used when flooding a peer that

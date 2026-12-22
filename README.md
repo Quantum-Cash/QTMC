@@ -70,6 +70,15 @@ Use one or more as `--peer`. More seeds will be added here as the network grows.
 
 ### Upgrading
 
+**v0.1.7 (recommended for miners).** `--mine` now uses several CPU cores. By default it uses every
+CPU thread available to the process except one, so **expect much higher CPU use after upgrading**.
+Set `--mine-threads <N>` to choose the number yourself (`--mine-threads 1` uses one core, as before).
+Each core is also about 20% faster than in v0.1.6 on our test machine, and the log shows your speed
+once a minute. A miner started with `--peer` on an old chain (tip more than 2 hours old, such as a new
+data directory) now waits until it has synced before it mines, so it no longer builds blocks on an
+outdated tip. No consensus rule, block, transaction or P2P message format changed: rebuild and restart
+on your existing data directory.
+
 **v0.1.6 (recommended for nodes that accept inbound connections).** The limit on inbound connections
 per IP and the 1-hour bans now apply to the IP address. Before, they were tracked by IP and port, so
 they did not hold. A node now accepts up to 4 inbound connections from one IP (32 in total), which
@@ -137,6 +146,8 @@ Add `--mine <your qtmc1… address>` to the node command. Block rewards (current
 ```bash
 ./target/release/qtmc-node --data-dir ./data --peer seed1.qtmc.fyi:9333 --mine <your-qtmc1-address>
 ```
+
+The miner uses all CPU threads but one. Add `--mine-threads <N>` to use fewer (cooler, quieter, less power) or more. In Docker, a CPU limit such as `docker run --cpus 4` lowers the default too. A new node syncs first and then starts mining; once a minute the log shows your speed, for example `miner: 10.50 MH/s on 3 thread(s)`.
 
 ## Wallet
 

@@ -3,19 +3,25 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use qtmc_node::is_valid_address;
 use qtmc_node::node::{ChainNode, NetworkMode, NodeError};
-use qtmc_node::p2p::{P2pServer, DEFAULT_P2P_BIND, PeerTarget};
+use qtmc_node::p2p::{MiningHold, P2pServer, DEFAULT_P2P_BIND, PeerTarget};
 use qtmc_node::rpc::{RpcError, RpcServer};
 
 const DEFAULT_DATA_DIR: &str = "./data";
 const DEFAULT_RPC_BIND: &str = "127.0.0.1:9332";
+/// Upper bound for `--mine-threads` (a typo guard, not a tuning value).
+const MAX_MINE_THREADS: usize = 1_024;
+/// How often the miner logs its hashrate, after a first line at one tenth of this.
+const HASHRATE_LOG_SECS: u64 = 60;
+/// Mine anyway when a peer claims a longer chain but our tip has not moved for this long.
+const CATCH_UP_STALL_SECS: u64 = 600;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CliConfig {
@@ -26,6 +32,8 @@ struct CliConfig {
     genesis_manifest: Option<PathBuf>,
     devnet: bool,
     mine_address: Option<String>,
+    /// `--mine-threads`; `None` means [`default_mine_threads`].
+    mine_threads: Option<usize>,
     peers: Vec<PeerTarget>,
     allow_deep_reorg: bool,
     show_help: bool,
@@ -46,6 +54,7 @@ where
     let mut genesis_manifest: Option<PathBuf> = None;
     let mut devnet = false;
     let mut mine_address: Option<String> = None;
+    let mut mine_threads: Option<usize> = None;
     let mut peers: Vec<PeerTarget> = Vec::new();
     let mut allow_deep_reorg = false;
     let mut show_help = false;
@@ -102,6 +111,21 @@ where
                 }
                 mine_address = Some(val);
             }
+            "--mine-threads" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "--mine-threads requires a number".to_string())?;
+                let threads = val
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| (1..=MAX_MINE_THREADS).contains(n))
+                    .ok_or_else(|| {
+                        format!(
+                            "invalid --mine-threads '{val}': expected a whole number from 1 to {MAX_MINE_THREADS}"
+                        )
+                    })?;
+                mine_threads = Some(threads);
+            }
             "--peer" => {
                 let val = iter
                     .next()
@@ -152,6 +176,9 @@ where
     if !show_help && devnet && genesis_manifest.is_some() {
         return Err(NodeError::DevnetManifestConflict.to_string());
     }
+    if !show_help && mine_threads.is_some() && mine_address.is_none() {
+        return Err("--mine-threads needs --mine <ADDRESS>".to_string());
+    }
 
     Ok(CliConfig {
         data_dir,
@@ -161,6 +188,7 @@ where
         genesis_manifest,
         devnet,
         mine_address,
+        mine_threads,
         peers,
         allow_deep_reorg,
         show_help,
@@ -184,12 +212,89 @@ OPTIONS:
                                    must produce the same Block 0 hash or the node refuses to start
     --devnet                       Use 10 deterministic test founder addresses (devnet only)
     --mine <ADDRESS>               Mine blocks in the background (SHA3-256 PoW); rewards go to ADDRESS
+    --mine-threads <N>             CPU threads used by --mine (default: all but one, at least 1)
     --peer <host:port>             Outbound peer (IP or DNS name), repeatable
     --allow-deep-reorg             Recovery only, for ONE run: ignore finality (max reorg depth
                                    100 blocks) so a node that was cut off from the network can
                                    switch back to the heavier public chain. Never leave it on.
     -h, --help                     Print help information"
     );
+}
+
+/// Threads used when `--mine-threads` is not given: every CPU available to the process (CPU
+/// affinity and container CPU limits count) except one, left free for syncing and other programs.
+fn default_mine_threads() -> usize {
+    let cpus = thread::available_parallelism().map_or(1, |n| n.get());
+    cpus.saturating_sub(1).clamp(1, MAX_MINE_THREADS)
+}
+
+/// Wait until [`P2pServer::mining_hold`] allows mining. Returns `false` if `stop` was raised.
+fn wait_until_ready_to_mine(node: &ChainNode, p2p: &P2pServer, stop: &AtomicBool) -> bool {
+    let mut announced: Option<std::mem::Discriminant<MiningHold>> = None;
+    let mut last_tip = None;
+    let mut last_progress = Instant::now();
+    while !stop.load(Ordering::Relaxed) {
+        let hold = match p2p.mining_hold() {
+            Ok(Some(hold)) => hold,
+            Ok(None) => {
+                if announced.is_some() {
+                    eprintln!("miner: caught up with the network, starting to mine");
+                }
+                return true;
+            }
+            Err(err) => {
+                eprintln!("miner: {err}; retrying in 2s");
+                thread::sleep(Duration::from_secs(2));
+                continue;
+            }
+        };
+        let tip = node.storage().tip().ok().flatten().map(|t| t.hash);
+        // Waiting for a peer is not a stalled sync: the clock starts once one is connected.
+        if tip != last_tip || hold == MiningHold::NoPeer {
+            last_tip = tip;
+            last_progress = Instant::now();
+        } else if last_progress.elapsed() >= Duration::from_secs(CATCH_UP_STALL_SECS) {
+            eprintln!(
+                "miner: a peer reports a longer chain but no block arrived for {CATCH_UP_STALL_SECS}s; mining on our tip"
+            );
+            return true;
+        }
+        let kind = std::mem::discriminant(&hold);
+        if announced != Some(kind) {
+            announced = Some(kind);
+            match hold {
+                MiningHold::NoPeer => eprintln!("miner: waiting for a --peer connection before mining"),
+                MiningHold::CatchingUp { our_height, peer_height } => eprintln!(
+                    "miner: waiting for the chain to sync before mining (height {our_height} of {peer_height})"
+                ),
+            }
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    false
+}
+
+/// Log the hashrate of `hashes` (total hashes tried) while the miner runs.
+fn spawn_hashrate_log(hashes: Arc<AtomicU64>, threads: usize, stop: Arc<AtomicBool>) {
+    thread::spawn(move || {
+        let mut wait = Duration::from_secs(HASHRATE_LOG_SECS / 10);
+        while !stop.load(Ordering::Relaxed) {
+            let before = hashes.load(Ordering::Relaxed);
+            if before == 0 {
+                // Still waiting for the sync: start measuring with the first hash.
+                thread::sleep(Duration::from_millis(500));
+                continue;
+            }
+            let start = Instant::now();
+            thread::sleep(wait);
+            let tried = hashes.load(Ordering::Relaxed).wrapping_sub(before);
+            if tried > 0 {
+                let mhs = tried as f64 / start.elapsed().as_secs_f64() / 1e6;
+                eprintln!("miner: {mhs:.2} MH/s on {threads} thread(s)");
+                wait = Duration::from_secs(HASHRATE_LOG_SECS);
+            }
+        }
+    });
 }
 
 /// Background block production: mine on top of the tip, forever, until `stop` is raised.
@@ -199,11 +304,14 @@ fn spawn_miner(
     node: Arc<ChainNode>,
     p2p_server: Arc<P2pServer>,
     address: String,
+    threads: usize,
     stop: Arc<AtomicBool>,
 ) {
-    std::thread::spawn(move || {
-        while !stop.load(Ordering::Relaxed) {
-            match node.mine_next_block(&address, &stop) {
+    let hashes = Arc::new(AtomicU64::new(0));
+    spawn_hashrate_log(Arc::clone(&hashes), threads, Arc::clone(&stop));
+    thread::spawn(move || {
+        while wait_until_ready_to_mine(&node, &p2p_server, &stop) {
+            match node.mine_next_block_with(&address, &stop, threads, &hashes) {
                 Ok(Some(block)) => {
                     if let Err(e) = p2p_server.announce_mined_block(&block) {
                         eprintln!(
@@ -220,7 +328,7 @@ fn spawn_miner(
                 Ok(None) => break,
                 Err(err) => {
                     eprintln!("miner: {err}; retrying in 2s");
-                    std::thread::sleep(Duration::from_secs(2));
+                    thread::sleep(Duration::from_secs(2));
                 }
             }
         }
@@ -320,8 +428,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let stop = Arc::new(AtomicBool::new(false));
     if let Some(address) = config.mine_address.clone() {
-        eprintln!("background miner enabled; coinbase rewards -> {address}");
-        spawn_miner(Arc::clone(&node), Arc::clone(&p2p_server), address, Arc::clone(&stop));
+        let threads = config.mine_threads.unwrap_or_else(default_mine_threads);
+        eprintln!("background miner enabled on {threads} CPU thread(s); coinbase rewards -> {address}");
+        spawn_miner(
+            Arc::clone(&node),
+            Arc::clone(&p2p_server),
+            address,
+            threads,
+            Arc::clone(&stop),
+        );
     }
     server.wait();
     p2p_server.stop();
@@ -413,6 +528,34 @@ mod tests {
         assert_eq!(cfg.mine_address, Some(addr));
         assert!(parse_args(to_args(&["--mine", "notanaddress"])).is_err());
         assert!(parse_args(to_args(&["--mine"])).is_err());
+    }
+
+    #[test]
+    fn mine_threads_flag_is_validated() {
+        let addr = qtmc_node::derive_address(b"miner-pk");
+        let parse = |extra: &[&str]| {
+            let mut args = to_args(&["--mine", &addr]);
+            args.extend(to_args(extra));
+            parse_args(args)
+        };
+        assert_eq!(parse(&[]).unwrap().mine_threads, None);
+        assert_eq!(parse(&["--mine-threads", "1"]).unwrap().mine_threads, Some(1));
+        assert_eq!(parse(&["--mine-threads", "1024"]).unwrap().mine_threads, Some(1024));
+        for bad in ["0", "1025", "-1", "2.5", "all", ""] {
+            assert!(parse(&["--mine-threads", bad]).is_err(), "{bad:?} should be rejected");
+        }
+        assert!(parse(&["--mine-threads"]).is_err());
+        // Without --mine the flag would silently do nothing.
+        let err = parse_args(to_args(&["--mine-threads", "4"])).unwrap_err();
+        assert!(err.contains("--mine"), "{err}");
+    }
+
+    #[test]
+    fn default_mine_threads_leaves_one_cpu_free() {
+        let cpus = thread::available_parallelism().map_or(1, |n| n.get());
+        let threads = default_mine_threads();
+        assert!(threads >= 1);
+        assert_eq!(threads, (cpus - 1).clamp(1, MAX_MINE_THREADS));
     }
 
     #[test]

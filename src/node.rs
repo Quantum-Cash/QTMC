@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as Sha2Digest, Sha256};
 use thiserror::Error;
 
-use crate::pow::{difficulty_from_target, grind_nonce, target_to_f64, DEVNET_GENESIS_TARGET};
+use crate::pow::{difficulty_from_target, grind_parallel, target_to_f64, DEVNET_GENESIS_TARGET};
 use crate::storage::{ChainStorage, ChainReorg, StorageError};
 use crate::{
     block_subsidy, chain_id_from_genesis_hash, derive_address,
@@ -22,7 +22,7 @@ use crate::{
     HALVING_INTERVAL_BLOCKS, MAX_SUPPLY_UNITS, VESTING_MONTHS,
 };
 
-/// Nonce attempts between stop/tip/refresh checks while mining.
+/// Nonce attempts per thread between stop/tip/refresh checks while mining.
 const MINING_CHUNK_ITERS: u64 = 20_000;
 /// Rebuild the block template (timestamp, target, mempool) at least this often.
 const MINING_TEMPLATE_REFRESH_SECS: u64 = 5;
@@ -1597,6 +1597,18 @@ impl ChainNode {
         coinbase_address: &str,
         stop: &AtomicBool,
     ) -> Result<Option<BlockView>, NodeError> {
+        self.mine_next_block_with(coinbase_address, stop, 1, &AtomicU64::new(0))
+    }
+
+    /// [`Self::mine_next_block`] on `threads` CPU threads. `hashes` is increased by the number
+    /// of hashes tried, so the caller can report a hashrate.
+    pub fn mine_next_block_with(
+        &self,
+        coinbase_address: &str,
+        stop: &AtomicBool,
+        threads: usize,
+        hashes: &AtomicU64,
+    ) -> Result<Option<BlockView>, NodeError> {
         if !is_valid_address(coinbase_address) {
             return Err(NodeError::InvalidAddress);
         }
@@ -1711,29 +1723,24 @@ impl ChainNode {
             // Grind in chunks; rebuild the template every few seconds (fresh timestamp/target and
             // mempool) or as soon as the tip moves.
             let started = current_unix_timestamp();
-            let mut start_nonce: u64 = 0;
-            let found = loop {
-                if grind_nonce(&mut block.header, start_nonce, MINING_CHUNK_ITERS) {
-                    break true;
-                }
-                start_nonce = start_nonce.wrapping_add(MINING_CHUNK_ITERS);
+            let stale = || -> Result<bool, NodeError> {
                 if stop.load(Ordering::Relaxed) {
-                    return Ok(None);
+                    return Ok(true);
                 }
                 let tip_moved = self
                     .storage
                     .tip()?
                     .map(|t| t.hash != req.prev_hash)
                     .unwrap_or(true);
-                if tip_moved
-                    || current_unix_timestamp().saturating_sub(started) >= MINING_TEMPLATE_REFRESH_SECS
-                {
-                    break false;
-                }
+                Ok(tip_moved
+                    || current_unix_timestamp().saturating_sub(started) >= MINING_TEMPLATE_REFRESH_SECS)
             };
-            if !found {
+            let Some(nonce) =
+                grind_parallel(&block.header, threads, MINING_CHUNK_ITERS, hashes, stale)?
+            else {
                 continue;
-            }
+            };
+            block.header.nonce = nonce;
 
             // Final size check on the block exactly as `apply_block_at` measures it.
             let serialized = serde_json::to_vec(&block)?;
@@ -2240,7 +2247,7 @@ mod tests {
             all_txs,
         );
         assert!(
-            grind_nonce(&mut block.header, 0, 10_000_000),
+            crate::pow::grind_nonce(&mut block.header, 0, 10_000_000),
             "devnet PoW is trivial"
         );
         block
@@ -2579,6 +2586,32 @@ mod tests {
 
     /// Mempool larger than one block by bytes: the template stops before a transaction would
     /// push `serde_json::to_vec(&block)` over `max_block_bytes`. Leftovers are mined next.
+    #[test]
+    fn multi_threaded_mining_builds_a_valid_chain_and_honours_stop() {
+        let db = TestDb::new("multi_thread_mining");
+        let node = ChainNode::open(&db.path, NetworkMode::Devnet).expect("node opens");
+        node.bootstrap_genesis(None).expect("genesis");
+        let addr = &devnet_founder_addresses()[0];
+        let never = AtomicBool::new(false);
+        let hashes = AtomicU64::new(0);
+        for height in 1..=20u64 {
+            // `apply_block` checks target, PoW and subsidy, so success means a valid block.
+            let block = node
+                .mine_next_block_with(addr, &never, 8, &hashes)
+                .expect("mined block accepted")
+                .expect("not stopped");
+            assert_eq!(block.header.height, height);
+        }
+        assert_eq!(node.storage().tip_height().unwrap(), Some(20));
+        assert!(hashes.load(Ordering::Relaxed) >= 20);
+
+        let stopped = AtomicBool::new(true);
+        let before = hashes.load(Ordering::Relaxed);
+        assert!(node.mine_next_block_with(addr, &stopped, 8, &hashes).unwrap().is_none());
+        assert_eq!(hashes.load(Ordering::Relaxed), before);
+        assert_eq!(node.storage().tip_height().unwrap(), Some(20));
+    }
+
     #[test]
     fn mine_next_block_respects_max_block_byte_limit() {
         let db = TestDb::new("mine_block_byte_limit");
