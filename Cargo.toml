@@ -1,6 +1,6 @@
 [package]
 name = "qtmc-node"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
 rust-version = "1.85"
 description = "Post-quantum (FIPS 204 ML-DSA-65) Layer-1 UTXO node with consensus vesting"

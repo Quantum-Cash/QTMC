@@ -70,6 +70,14 @@ Use one or more as `--peer`. More seeds will be added here as the network grows.
 
 ### Upgrading
 
+**v0.1.6 (recommended for nodes that accept inbound connections).** The limit on inbound connections
+per IP and the 1-hour bans now apply to the IP address. Before, they were tracked by IP and port, so
+they did not hold. A node now accepts up to 4 inbound connections from one IP (32 in total), which
+leaves room for several miners behind one home or office IP. If you run more than 4, connect one node
+to the seed and point the others at it with `--peer`. Nodes that do not open port 9333 to the internet
+can upgrade whenever convenient. No consensus rule, block, transaction or P2P message format changed:
+rebuild and restart on your existing data directory.
+
 **v0.1.5 (recommended for new and syncing nodes).** Fixes a slow first sync. A new node announced
 every block it applied back to the node that had just sent it. On a fast machine this hit the peer's
 rate limit: the peer disconnected after several hundred blocks, and the wait before reconnecting grew

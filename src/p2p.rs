@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
-use std::net::{SocketAddr, Shutdown, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, Shutdown, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -128,8 +128,15 @@ impl std::fmt::Display for PeerTarget {
 pub const MAX_INBOUND_PEERS: usize = 32;
 /// Maximum total outbound peers.
 pub const MAX_OUTBOUND_PEERS: usize = 8;
-/// Maximum inbound peers from a single remote IP.
-const MAX_INBOUND_PER_IP: usize = 2;
+/// Maximum inbound peers from a single remote IP. Several miners can share one home or
+/// office IP, while one IP must not be able to fill [`MAX_INBOUND_PEERS`].
+const MAX_INBOUND_PER_IP: usize = 4;
+
+/// The remote IP used for the per-IP cap and bans. The port is dropped (it differs on every
+/// connection) and IPv4-mapped IPv6 addresses count as IPv4.
+fn remote_ip(addr: &SocketAddr) -> IpAddr {
+    addr.ip().to_canonical()
+}
 
 // -----------------------------------------------------------------------------
 // Per-peer message rate limit (token bucket)
@@ -228,6 +235,8 @@ pub enum P2pError {
     UnexpectedMessage { expected: &'static str, got: &'static str },
     #[error("per-peer message rate limit exceeded")]
     RateLimited,
+    #[error("peer banned for misbehaviour")]
+    Banned,
 }
 
 impl P2pError {
@@ -386,9 +395,9 @@ pub struct P2pServer {
     /// duplicate outbound connections in the reconnect loop.
     connected_addresses: Mutex<HashSet<SocketAddr>>,
     /// Remote IP -> count of currently connected inbound peers (per-IP cap).
-    inbound_per_ip: Mutex<HashMap<SocketAddr, usize>>,
+    inbound_per_ip: Mutex<HashMap<IpAddr, usize>>,
     /// Remote IP -> Instant when the ban expires (bans are in-memory only).
-    banned_ips: Mutex<HashMap<SocketAddr, Instant>>,
+    banned_ips: Mutex<HashMap<IpAddr, Instant>>,
     /// Outbound peer address -> backoff state for exponential reconnect backoff.
     backoff: Mutex<HashMap<SocketAddr, BackoffState>>,
     /// Recently-seen transaction IDs (bounded LRU). Cached txids skip validation
@@ -637,24 +646,26 @@ impl P2pServer {
             .banned_ips
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(expiry) = banned.get(addr) {
+        let ip = remote_ip(addr);
+        if let Some(expiry) = banned.get(&ip) {
             if Instant::now() < *expiry {
                 return true;
             }
-            let _ = banned.remove(addr);
+            let _ = banned.remove(&ip);
         }
         false
     }
 
     /// Ban `addr` for [`BAN_DURATION_SECS`] seconds (in-memory only).
     fn ban_ip(&self, addr: SocketAddr) {
+        let ip = remote_ip(&addr);
         let expiry = Instant::now() + Duration::from_secs(BAN_DURATION_SECS);
         let mut banned = self
             .banned_ips
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        banned.insert(addr, expiry);
-        eprintln!("p2p: banned IP {addr} for {BAN_DURATION_SECS}s (misbehaviour)");
+        banned.insert(ip, expiry);
+        eprintln!("p2p: banned IP {ip} for {BAN_DURATION_SECS}s (misbehaviour)");
     }
 
     /// Add `points` to `peer`'s misbehaviour score. If the score reaches
@@ -687,7 +698,7 @@ impl P2pServer {
             .inbound_per_ip
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        per_ip.get(addr).copied().unwrap_or(0) < MAX_INBOUND_PER_IP
+        per_ip.get(&remote_ip(addr)).copied().unwrap_or(0) < MAX_INBOUND_PER_IP
     }
 
     /// Reserve an inbound slot for `addr` (increment total and per-IP counts).
@@ -698,7 +709,7 @@ impl P2pServer {
             .inbound_per_ip
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        *per_ip.entry(*addr).or_insert(0) += 1;
+        *per_ip.entry(remote_ip(addr)).or_insert(0) += 1;
     }
 
     /// Release an inbound slot for `addr` (decrement total and per-IP counts).
@@ -709,10 +720,11 @@ impl P2pServer {
             .inbound_per_ip
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(count) = per_ip.get_mut(addr) {
+        let ip = remote_ip(addr);
+        if let Some(count) = per_ip.get_mut(&ip) {
             *count = count.saturating_sub(1);
             if *count == 0 {
-                let _ = per_ip.remove(addr);
+                let _ = per_ip.remove(&ip);
             }
         }
     }
@@ -778,6 +790,7 @@ impl P2pServer {
                 Ok((stream, addr)) => {
                     // Refuse banned IPs at accept time (before any handshake).
                     if !self.can_accept_inbound(&addr) {
+                        eprintln!("p2p: refused inbound {addr} (banned, or connection limit reached)");
                         let _ = stream.shutdown(Shutdown::Both);
                         continue;
                     }
@@ -1174,12 +1187,15 @@ impl P2pServer {
                         | Err(NodeError::Consensus(ConsensusError::Overflow)) => {
                             // Invalid signature / wrong chain_id / malformed / oversize:
                             // misbehaviour score.
-                            Self::record_misbehaviour(
+                            let score = Self::record_misbehaviour(
                                 &peer,
                                 SCORE_INVALID_TRANSACTION,
                                 &server,
                                 peer_addr,
                             );
+                            if score >= BAN_THRESHOLD {
+                                return Err(P2pError::Banned);
+                            }
                         }
                         Err(NodeError::Consensus(ConsensusError::UtxoLocked { .. })) => {
                             // UTXO time-locked: not peer misbehaviour (may become valid
@@ -3254,8 +3270,19 @@ mod tests {
         let _ = conn.flush();
     }
 
-    /// Per-IP inbound cap (2) is enforced at accept time and slots are released on
-    /// disconnect so a subsequent connection from the same IP is accepted.
+    /// `true` if the server closes `conn` within 3 s, well before the 10 s handshake
+    /// deadline would close it anyway.
+    fn closed_at_once(mut conn: TcpStream) -> bool {
+        conn.set_read_timeout(Some(Duration::from_secs(3))).expect("set timeout");
+        match conn.read(&mut [0u8; 1]) {
+            Ok(n) => n == 0,
+            Err(e) => e.kind() == std::io::ErrorKind::ConnectionReset,
+        }
+    }
+
+    /// The per-IP inbound cap counts connections by IP, not by IP and port: the connection
+    /// after the last allowed one is refused at accept time, and slots are released on
+    /// disconnect.
     #[test]
     fn inbound_per_ip_cap_refused_and_slot_released() {
         let pair = Pair::new();
@@ -3265,35 +3292,91 @@ mod tests {
         );
         let _acc = Arc::clone(&alice_server);
         let h = thread::spawn(move || { let _ = P2pServer::accept_loop(_acc); });
-
-        // Connect 2 peers from 127.0.0.1 (per-IP cap = 2).
-        let conn1 = TcpStream::connect(alice_addr).expect("conn1 connects");
-        let conn2 = TcpStream::connect(alice_addr).expect("conn2 connects");
-        thread::sleep(Duration::from_millis(200));
-
-        // 3rd connection from the same IP must be refused at accept time (socket
-        // closed before any handshake thread is spawned).
-        let mut conn3 = TcpStream::connect(alice_addr).expect("conn3 TCP connects");
-        thread::sleep(Duration::from_millis(200));
-        let mut buf = [0u8; 1];
-        let n = conn3.read(&mut buf).unwrap_or(0);
-        assert_eq!(n, 0, "3rd inbound from same IP should be refused at accept time");
-        drop(conn3);
-
-        // Disconnect the 2 accepted peers -> slots released.
-        drop(conn1);
-        drop(conn2);
-        thread::sleep(Duration::from_millis(400));
-
-        // After slot release, a new connection from the same IP is accepted.
-        let mut conn4 = TcpStream::connect(alice_addr).expect("conn4 connects");
-        thread::sleep(Duration::from_millis(200));
         let genesis_hash = hex::encode(pair.alice.storage().tip().unwrap().unwrap().hash);
         let cid = hex::encode(pair.alice.storage().chain_id().unwrap().unwrap());
-        complete_inbound_handshake(&mut conn4, &cid, &genesis_hash);
-        drop(conn4);
+
+        // Every connection up to the cap completes a handshake.
+        let conns: Vec<TcpStream> = (0..MAX_INBOUND_PER_IP)
+            .map(|_| {
+                let mut conn = TcpStream::connect(alice_addr).expect("connects");
+                complete_inbound_handshake(&mut conn, &cid, &genesis_hash);
+                conn
+            })
+            .collect();
+        let extra = TcpStream::connect(alice_addr).expect("TCP connects");
+        assert!(closed_at_once(extra), "one more from the same IP is refused");
+
+        // Disconnect all -> slots released -> the same IP is accepted again.
+        drop(conns);
+        thread::sleep(Duration::from_millis(400));
+        let mut again = TcpStream::connect(alice_addr).expect("connects");
+        complete_inbound_handshake(&mut again, &cid, &genesis_hash);
+        drop(again);
 
         alice_server.stop();
+        let _ = h.join();
+    }
+
+    /// The cap and bans apply per IP: other ports share them, other IPs do not, and an
+    /// IPv4-mapped IPv6 address is the same IP.
+    #[test]
+    fn ip_cap_and_ban_ignore_port_but_not_ip() {
+        let pair = Pair::new();
+        let server = P2pServer::start("127.0.0.1:0".parse().unwrap(), Arc::clone(&pair.alice), vec![])
+            .expect("server");
+        let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+        for port in 1..=MAX_INBOUND_PER_IP {
+            let addr = a(&format!("203.0.113.10:{port}"));
+            assert!(server.can_accept_inbound(&addr));
+            server.accept_slot_reserved(&addr);
+        }
+        assert!(!server.can_accept_inbound(&a("203.0.113.10:9999")));
+        assert!(!server.can_accept_inbound(&a("[::ffff:203.0.113.10]:9999")));
+        assert!(server.can_accept_inbound(&a("203.0.113.11:1")));
+        server.release_inbound_slot(&a("203.0.113.10:1"));
+        assert!(server.can_accept_inbound(&a("203.0.113.10:9999")));
+
+        server.ban_ip(a("203.0.113.11:1"));
+        assert!(!server.can_accept_inbound(&a("203.0.113.11:2")));
+        assert!(server.can_accept_inbound(&a("203.0.113.12:2")));
+    }
+
+    /// Two invalid transactions reach the ban threshold: the peer is disconnected and its
+    /// IP cannot reconnect from a new port.
+    #[test]
+    fn banned_peer_is_disconnected_and_cannot_reconnect() {
+        let pair = Pair::new();
+        let server = Arc::new(
+            P2pServer::start("127.0.0.1:0".parse().unwrap(), Arc::clone(&pair.alice), vec![])
+                .expect("server"),
+        );
+        let addr = server.local_addr().unwrap();
+        let acc = Arc::clone(&server);
+        let h = thread::spawn(move || { let _ = P2pServer::accept_loop(acc); });
+        let genesis_hash = hex::encode(pair.alice.storage().tip().unwrap().unwrap().hash);
+        let cid = hex::encode(pair.alice.storage().chain_id().unwrap().unwrap());
+
+        let mut conn = TcpStream::connect(addr).expect("connects");
+        complete_inbound_handshake(&mut conn, &cid, &genesis_hash);
+        for value in [1, 2] {
+            send_raw(&mut conn, &P2pMessage::Tx {
+                tx: Transaction {
+                    version: 1,
+                    chain_id: [1u8; 32], // wrong chain
+                    inputs: vec![],
+                    outputs: vec![TxOutput {
+                        value,
+                        address: crate::node::devnet_founder_addresses()[0].clone(),
+                        unlock_height: 0,
+                    }],
+                },
+            });
+        }
+        assert!(closed_at_once(conn), "disconnected at the ban threshold");
+        let again = TcpStream::connect(addr).expect("TCP connects");
+        assert!(closed_at_once(again), "banned IP is refused on a new port");
+
+        server.stop();
         let _ = h.join();
     }
 

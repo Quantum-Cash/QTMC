@@ -62,5 +62,5 @@ and refuses an existing data directory whose stored Block 0 differs. `chain_id =
 ## 7. P2P
 
 - Handshake (`Version` / `VerAck`) checks protocol version, network, genesis hash and `chain_id` before anything else.
-- Limits: 32 inbound and 8 outbound peers, at most 2 inbound per IP, per-peer token-bucket rate limit, frame size capped at the max block size, misbehaving peers banned for 1 hour.
+- Limits: 32 inbound and 8 outbound peers, at most 4 inbound per IP, per-peer token-bucket rate limit, frame size capped at the max block size, misbehaving peers banned for 1 hour.
 - Blocks are announced by header; peers fetch missing blocks with `GetBlocks` (up to 500 per response) and verify proof-of-work before storing.
