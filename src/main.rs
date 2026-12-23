@@ -36,6 +36,7 @@ struct CliConfig {
     mine_threads: Option<usize>,
     peers: Vec<PeerTarget>,
     allow_deep_reorg: bool,
+    no_discovery: bool,
     show_help: bool,
 }
 
@@ -57,6 +58,7 @@ where
     let mut mine_threads: Option<usize> = None;
     let mut peers: Vec<PeerTarget> = Vec::new();
     let mut allow_deep_reorg = false;
+    let mut no_discovery = false;
     let mut show_help = false;
 
     let mut iter = args.into_iter();
@@ -164,6 +166,9 @@ where
             "--allow-deep-reorg" => {
                 allow_deep_reorg = true;
             }
+            "--no-discovery" => {
+                no_discovery = true;
+            }
             "--help" | "-h" => {
                 show_help = true;
             }
@@ -191,6 +196,7 @@ where
         mine_threads,
         peers,
         allow_deep_reorg,
+        no_discovery,
         show_help,
     })
 }
@@ -214,11 +220,24 @@ OPTIONS:
     --mine <ADDRESS>               Mine blocks in the background (SHA3-256 PoW); rewards go to ADDRESS
     --mine-threads <N>             CPU threads used by --mine (default: all but one, at least 1)
     --peer <host:port>             Outbound peer (IP or DNS name), repeatable
+    --no-discovery                 Private node: connect only to --peer nodes, and never let this
+                                   node's address be passed on to others. Same as setting the
+                                   environment variable QTMC_DISCOVERY=off
     --allow-deep-reorg             Recovery only, for ONE run: ignore finality (max reorg depth
                                    100 blocks) so a node that was cut off from the network can
                                    switch back to the heavier public chain. Never leave it on.
     -h, --help                     Print help information"
     );
+}
+
+/// Discovery is on unless `--no-discovery` or `QTMC_DISCOVERY` says otherwise. A value we
+/// don't recognise counts as off: a typo must not expose a node meant to be private.
+fn discovery_enabled(no_discovery: bool, env: Option<&str>) -> bool {
+    let env_on = match env.map(|v| v.trim().to_ascii_lowercase()) {
+        None => true,
+        Some(v) => matches!(v.as_str(), "" | "on" | "1" | "true" | "yes"),
+    };
+    !no_discovery && env_on
 }
 
 /// Threads used when `--mine-threads` is not given: every CPU available to the process (CPU
@@ -395,11 +414,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // P2P networking on port 9333 (reachable by other nodes, unlike loopback-only RPC).
-    let p2p_server = Arc::new(P2pServer::start(
-        config.p2p_bind,
-        Arc::clone(&node),
-        config.peers.clone(),
-    )?);
+    let mut p2p_server =
+        P2pServer::start(config.p2p_bind, Arc::clone(&node), config.peers.clone())?;
+    let env = std::env::var_os("QTMC_DISCOVERY");
+    if discovery_enabled(config.no_discovery, env.as_deref().map(|v| v.to_string_lossy()).as_deref()) {
+        p2p_server = p2p_server.with_discovery(Some(config.data_dir.join("peers.json")));
+    } else {
+        eprintln!("p2p: discovery is off (only --peer connections)");
+    }
+    let p2p_server = Arc::new(p2p_server);
     let p2p_addr = p2p_server.local_addr()?;
 
     // Connect to configured bootstrap/seed peers on startup.
@@ -407,6 +430,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     // Background reconnect loop for outbound/seed peers (retries every 5s).
     let reconnect_handle = P2pServer::reconnect_loop(Arc::clone(&p2p_server), 5);
+
+    let discovery_handle = P2pServer::discovery_loop(Arc::clone(&p2p_server));
 
     let p2p_handle = {
         let server = Arc::clone(&p2p_server);
@@ -442,6 +467,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     p2p_server.stop();
     let _ = p2p_handle.join();
     let _ = reconnect_handle.join();
+    let _ = discovery_handle.join();
     stop.store(true, Ordering::Relaxed);
     Ok(())
 }
@@ -519,6 +545,19 @@ mod tests {
 
         // Missing argument is rejected.
         assert!(parse_args(to_args(&["--peer"])).is_err());
+    }
+
+    #[test]
+    fn discovery_can_be_switched_off() {
+        assert!(!parse_args(vec![]).unwrap().no_discovery);
+        assert!(parse_args(to_args(&["--no-discovery"])).unwrap().no_discovery);
+        for on in [None, Some(""), Some("on"), Some("1"), Some("TRUE")] {
+            assert!(discovery_enabled(false, on), "{on:?}");
+            assert!(!discovery_enabled(true, on), "{on:?}");
+        }
+        for off in ["off", "OFF", "0", "false", "no", "offf"] {
+            assert!(!discovery_enabled(false, Some(off)), "{off:?}");
+        }
     }
 
     #[test]

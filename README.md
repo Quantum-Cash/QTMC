@@ -58,6 +58,13 @@ or simply `docker compose up -d` (it peers with seed1 by default; set `QTMC_PEER
 - The JSON-RPC server only binds to loopback. Never expose port 9332 to the internet.
 - `--peer` accepts an IP or a DNS name and can be repeated.
 
+### Finding other nodes
+
+Your node asks the nodes it connects to for other public nodes, connects to up to 4 of them and remembers them in `peers.json` in its data directory. If a seed goes offline, nodes that have found each other keep working.
+
+- **Port 9333 closed on your router?** Nothing to do. Your node syncs, mines and sends as before over outbound connections, and it is not listed to others. Opening the port helps the network, because only reachable nodes can be found.
+- **Privacy:** if your node can be reached on its P2P port, its IP address and port are passed on to other nodes. Nodes you connect to also see your IP address, as in any peer-to-peer network. To connect only to your `--peer` nodes and never be listed, add `--no-discovery` (or set the environment variable `QTMC_DISCOVERY=off`).
+
 ### Seed nodes
 
 Public seed nodes (P2P port 9333):
@@ -69,6 +76,14 @@ Public seed nodes (P2P port 9333):
 Use one or more as `--peer`. More seeds will be added here as the network grows.
 
 ### Upgrading
+
+**v0.1.8 (recommended for every node).** Nodes now find each other: see
+[Finding other nodes](#finding-other-nodes). Before, a node knew only its `--peer` addresses, so it
+was cut off when the seed was down. **If port 9333 is reachable from the internet, your node's IP
+address is now passed on to other nodes**; `--no-discovery` turns this off. Earlier versions keep
+working with v0.1.8 nodes, but they do not find other nodes by themselves. A connection that stops
+accepting data is now closed instead of delaying block announcements to everyone else. No consensus
+rule, block or transaction format changed: rebuild and restart on your existing data directory.
 
 **v0.1.7 (recommended for miners).** `--mine` now uses several CPU cores. By default it uses every
 CPU thread available to the process except one, so **expect much higher CPU use after upgrading**.

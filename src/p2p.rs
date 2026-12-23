@@ -7,6 +7,8 @@
 //!   - BlockAnnounce: peer advertises a block hash + header it has.
 //!   - GetBlocks:     request blocks after a given hash (up to a limit).
 //!   - Block:         full block body.
+//!   - GetAddr/Addr:  peer discovery, only between nodes that both offered it in their
+//!     `Version` (older nodes drop a connection on a message type they don't know).
 //!
 //! When a full Block is received it is handed to `ChainNode::accept_p2p_block`, which
 //! stores it via `store_unvalidated_block`, activates the best chain (reorg if heavier),
@@ -16,13 +18,15 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, Shutdown, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::path::PathBuf;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize, ser::Error as SerdeError};
 use thiserror::Error;
 
+use crate::discovery::{self, AddrBook, MAX_ADDRS_PER_MESSAGE};
 use crate::node::{ChainNode, MAINNET_GENESIS_HASH, NetworkMode, NodeError};
 use crate::{chain_id_from_genesis_hash, Block, ConsensusError, GENESIS_CHAIN_ID, MAX_BLOCK_BYTES};
 
@@ -128,6 +132,9 @@ impl std::fmt::Display for PeerTarget {
 pub const MAX_INBOUND_PEERS: usize = 32;
 /// Maximum total outbound peers.
 pub const MAX_OUTBOUND_PEERS: usize = 8;
+/// Extra outbound connections to discovered nodes. They have their own limit, so they can
+/// never take a slot from the configured `--peer` connections ([`MAX_OUTBOUND_PEERS`]).
+pub const MAX_DISCOVERED_PEERS: usize = 4;
 /// Maximum inbound peers from a single remote IP. Several miners can share one home or
 /// office IP, while one IP must not be able to fill [`MAX_INBOUND_PEERS`].
 const MAX_INBOUND_PER_IP: usize = 4;
@@ -171,6 +178,61 @@ const SCORE_INVALID_BLOCK: u32 = 50;
 /// (bad signature, wrong chain_id, oversize transaction).
 const SCORE_INVALID_TRANSACTION: u32 = 50;
 
+
+/// Score added for an `Addr` message we did not ask for.
+const SCORE_UNSOLICITED_ADDR: u32 = 20;
+
+// -----------------------------------------------------------------------------
+// Peer discovery
+// -----------------------------------------------------------------------------
+
+/// Pause between two rounds of the discovery loop.
+const DISCOVERY_INTERVAL_SECS: u64 = 5;
+/// Dial timeout for discovered addresses (many of them are behind a closed router).
+const DISCOVERY_CONNECT_TIMEOUT_SECS: u64 = 5;
+/// How often a peer is asked for addresses while we want more connections / have enough.
+const GET_ADDR_INTERVAL_SECS: u64 = 120;
+const GET_ADDR_INTERVAL_FULL_SECS: u64 = 600;
+/// `GetAddr` is answered at most this often per connection.
+const ADDR_REPLY_INTERVAL_SECS: u64 = 30;
+/// A discovered connection that ends sooner than this counts as a failure.
+const DISCOVERED_MIN_SESSION_SECS: u64 = 60;
+/// The address book is written to disk at most this often.
+const DISCOVERY_SAVE_SECS: u64 = 10;
+
+/// Offer to exchange addresses, carried in `Version`. Nodes without discovery (older
+/// versions, or `--no-discovery`) leave it out, and older nodes ignore it.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiscoveryInfo {
+    /// P2P port other nodes may try, or 0 if this node must not be listed.
+    pub listen_port: u16,
+    /// Random per run; lets a node notice that it dialed itself.
+    pub nonce: u64,
+}
+
+/// Discovery state (`None` in [`P2pServer`] when discovery is off).
+struct Discovery {
+    info: DiscoveryInfo,
+    book: Mutex<AddrBook>,
+    file: Option<PathBuf>,
+    last_save: Mutex<Option<Instant>>,
+    /// Open connections to discovered nodes.
+    links: AtomicUsize,
+}
+
+/// How a connection came about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PeerKind {
+    Inbound,
+    /// Dialed because of `--peer`.
+    Configured,
+    /// Dialed because another node told us about it (or it is in the saved list).
+    Discovered,
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
 
 /// Who hears about a new block received from a peer.
 enum BlockRelay<'a> {
@@ -237,6 +299,8 @@ pub enum P2pError {
     RateLimited,
     #[error("peer banned for misbehaviour")]
     Banned,
+    #[error("discovered address is this node or does not want to be listed")]
+    NotAPeer,
 }
 
 impl P2pError {
@@ -269,6 +333,8 @@ pub enum P2pMessage {
         chain_id: String,
         best_height: u64,
         user_agent: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        discovery: Option<DiscoveryInfo>,
     },
     /// Handshake acknowledgement: sent after receiving and validating the peer's `Version`.
     VerAck,
@@ -291,6 +357,10 @@ pub enum P2pMessage {
     /// Transaction relay: a full transaction submitted by a peer or accepted locally.
     /// Uses the same `Transaction` type that `submit_tx` accepts over RPC.
     Tx { tx: crate::Transaction },
+    /// Ask for addresses of other nodes. Only sent to peers that offered discovery.
+    GetAddr,
+    /// Answer to `GetAddr`: `ip:port` of nodes the sender recently connected to.
+    Addr { addrs: Vec<String> },
 }
 
 /// Connected peer state: separate read and write stream handles (cloned from the same
@@ -310,6 +380,58 @@ struct Peer {
     connected_at: Instant,
     /// Latest height the peer told us about (handshake, then its announcements).
     best_height: AtomicU64,
+    kind: PeerKind,
+    /// The peer's discovery offer; unset until its `Version` arrives, or if it made none.
+    discovery: OnceLock<DiscoveryInfo>,
+    /// When we last sent `GetAddr` to this peer / last answered one from it.
+    addr_asked: Mutex<Option<Instant>>,
+    addr_answered: Mutex<Option<Instant>>,
+    /// We are waiting for an `Addr` from this peer.
+    addr_expected: AtomicBool,
+}
+
+impl Peer {
+    /// Set the socket timeouts and wrap a connected stream. The read timeout is shorter
+    /// than the handshake deadline, so the deadline fires on a silent peer.
+    fn new(stream: TcpStream, kind: PeerKind) -> std::io::Result<Self> {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(PEER_IO_TIMEOUT_SECS)));
+        let write_stream = stream.try_clone()?;
+        Ok(Self {
+            read_stream: Mutex::new(stream),
+            write_stream: Mutex::new(write_stream),
+            score: Mutex::new(0),
+            rate_limit: Mutex::new(TokenBucket::new()),
+            connected_at: Instant::now(),
+            best_height: AtomicU64::new(0),
+            kind,
+            discovery: OnceLock::new(),
+            addr_asked: Mutex::new(None),
+            addr_answered: Mutex::new(None),
+            addr_expected: AtomicBool::new(false),
+        })
+    }
+
+    /// Keep the discovery offer from the peer's validated `Version`.
+    fn remember_offer(&self, version: &P2pMessage) {
+        if let P2pMessage::Version { discovery: Some(info), .. } = version {
+            let _ = self.discovery.set(*info);
+        }
+    }
+
+    /// Close the connection; the peer's handler thread then ends and cleans up.
+    fn close(&self) {
+        let stream = self.write_stream.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = stream.shutdown(Shutdown::Both);
+    }
+
+    /// Send to a gossip target. A failed or timed-out write may have sent half a message,
+    /// so the connection is unusable: close it rather than stall every later gossip on it.
+    fn send_or_close(&self, msg: &P2pMessage) {
+        if P2pServer::send_message(&self.write_stream, msg).is_err() {
+            self.close();
+        }
+    }
 }
 
 /// Why `--mine` is waiting instead of mining (see [`P2pServer::mining_hold`]).
@@ -418,6 +540,27 @@ pub struct P2pServer {
     inbound_count: AtomicUsize,
     /// Total number of outbound peers currently connected.
     outbound_count: AtomicUsize,
+    /// Peer discovery; `None` = off.
+    discovery: Option<Discovery>,
+}
+
+impl Discovery {
+    /// Write the known nodes to disk if they changed. A failure (e.g. read-only disk) is
+    /// logged; the node simply starts with fewer known addresses next time.
+    fn save(&self) {
+        let Some(path) = &self.file else { return };
+        let mut last = self.last_save.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < Duration::from_secs(DISCOVERY_SAVE_SECS)) {
+            return;
+        }
+        let Some(body) = self.book.lock().unwrap_or_else(|e| e.into_inner()).take_unsaved() else {
+            return;
+        };
+        *last = Some(Instant::now());
+        if let Err(e) = discovery::write_file(path, &body) {
+            eprintln!("p2p: discovery: could not save {}: {e}", path.display());
+        }
+    }
 }
 
 impl P2pServer {
@@ -445,7 +588,35 @@ impl P2pServer {
             seen_txids: Mutex::new((VecDeque::new(), HashSet::new())),
             inbound_count: AtomicUsize::new(0),
             outbound_count: AtomicUsize::new(0),
+            discovery: None,
         })
+    }
+
+    /// Turn on peer discovery (then run [`Self::discovery_loop`]). `file` keeps the known
+    /// nodes across restarts. Problems with the file are logged, never fatal.
+    pub fn with_discovery(mut self, file: Option<PathBuf>) -> Self {
+        let devnet = self.node.network() == NetworkMode::Devnet;
+        // Bound to loopback on mainnet: nobody can reach us, so ask not to be listed.
+        let listen_port = match self.local_addr() {
+            Ok(a) if devnet || !a.ip().is_loopback() => a.port(),
+            _ => 0,
+        };
+        let mut book = AddrBook::new(devnet);
+        if let Some(path) = &file {
+            match book.load(path, unix_now()) {
+                Ok(0) => {}
+                Ok(n) => eprintln!("p2p: discovery: loaded {n} known node(s)"),
+                Err(e) => eprintln!("p2p: discovery: ignoring {}: {e}", path.display()),
+            }
+        }
+        self.discovery = Some(Discovery {
+            info: DiscoveryInfo { listen_port, nonce: discovery::random_u64() },
+            book: Mutex::new(book),
+            file,
+            last_save: Mutex::new(None),
+            links: AtomicUsize::new(0),
+        });
+        self
     }
 
     /// Connect to all configured outbound peers that are not already connected,
@@ -545,60 +716,14 @@ impl P2pServer {
         }
         match TcpStream::connect_timeout(&addr, Duration::from_secs(OUTBOUND_CONNECT_TIMEOUT_SECS)) {
             Ok(stream) => {
-                // Read timeout shorter than the handshake deadline so the deadline
-                // fires on a silent peer; write timeout stays at PEER_IO_TIMEOUT_SECS.
-                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-                let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(PEER_IO_TIMEOUT_SECS)));
-                let write_stream = stream.try_clone().expect("tcp stream clone");
-                let peer = Arc::new(Peer {
-                    read_stream: Mutex::new(stream),
-                    write_stream: Mutex::new(write_stream),
-                    score: Mutex::new(0),
-                    rate_limit: Mutex::new(TokenBucket::new()),
-                    connected_at: Instant::now(),
-                    best_height: AtomicU64::new(0),
-                });
-                {
-                    let mut addrs = self
-                        .connected_addresses
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    addrs.insert(addr);
-                }
+                let peer = Arc::new(Peer::new(stream, PeerKind::Configured)?);
+                self.connected_addresses
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(addr);
                 self.reserve_outbound_slot();
                 eprintln!("p2p: outbound peer connected: {display} ({addr}) (handshake pending)");
-                let server = Arc::clone(&self);
-                let peer_clone = Arc::clone(&peer);
-                let peer_addr = addr;
-                let connected_at = peer.connected_at;
-                thread::spawn(move || {
-                    // The peer is only admitted to `peers`/gossip after the handshake
-                    // completes inside `handle_peer`.
-                    let result = Self::handle_peer(
-                        Arc::clone(&server),
-                        Arc::clone(&peer_clone),
-                        true,
-                        peer_addr,
-                    );
-                    // Record exponential backoff on error disconnect, or reset after
-                    // a healthy (> 10 min) session.
-                    match &result {
-                        Err(_) => Self::record_backoff(&server, peer_addr, connected_at, false),
-                        Ok(()) => Self::record_backoff(&server, peer_addr, connected_at, true),
-                    }
-                    if let Err(e) = &result {
-                        eprintln!("p2p: peer handler for {peer_addr} ended: {e:?}");
-                    }
-                    // Release the outbound slot on disconnect.
-                    server.release_outbound_slot();
-                    // Remove peer on disconnect.
-                    if let Ok(mut list) = server.peers.lock() {
-                        list.retain(|p| !Arc::ptr_eq(p, &peer_clone));
-                    }
-                    if let Ok(mut addrs) = server.connected_addresses.lock() {
-                        addrs.remove(&peer_addr);
-                    }
-                });
+                self.spawn_outbound(peer, addr);
                 Ok(())
             }
             Err(e) => {
@@ -610,6 +735,207 @@ impl P2pServer {
                 Err(P2pError::Io(e))
             }
         }
+    }
+
+    /// Run an outbound connection in its own thread and clean up when it ends. The caller
+    /// has already added `addr` to `connected_addresses` and taken the slot for its kind.
+    fn spawn_outbound(self: Arc<Self>, peer: Arc<Peer>, addr: SocketAddr) {
+        let server = self;
+        thread::spawn(move || {
+            // The peer is only admitted to `peers`/gossip after the handshake completes
+            // inside `handle_peer`.
+            let result = Self::handle_peer(Arc::clone(&server), Arc::clone(&peer), true, addr);
+            if peer.kind == PeerKind::Discovered {
+                if let Some(d) = &server.discovery {
+                    if peer.connected_at.elapsed() < Duration::from_secs(DISCOVERED_MIN_SESSION_SECS) {
+                        d.book.lock().unwrap_or_else(|e| e.into_inner()).mark_failed(addr, unix_now());
+                    }
+                    d.links.fetch_sub(1, Ordering::Relaxed);
+                }
+            } else {
+                // Record exponential backoff on error disconnect, or reset after a
+                // healthy (> 10 min) session.
+                Self::record_backoff(&server, addr, peer.connected_at, result.is_ok());
+                if let Err(e) = &result {
+                    eprintln!("p2p: peer handler for {addr} ended: {e:?}");
+                }
+                server.release_outbound_slot();
+            }
+            if let Ok(mut list) = server.peers.lock() {
+                list.retain(|p| !Arc::ptr_eq(p, &peer));
+            }
+            if let Ok(mut addrs) = server.connected_addresses.lock() {
+                addrs.remove(&addr);
+            }
+        });
+    }
+
+    /// Background peer discovery (no-op when it is off). Runs in its own thread: dialing
+    /// unreachable addresses is slow and must not delay reconnects to `--peer` nodes.
+    pub fn discovery_loop(self: Arc<Self>) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
+            while self.discovery.is_some() && !self.stop.load(Ordering::Relaxed) {
+                Self::discovery_round(&self);
+                thread::sleep(Duration::from_secs(DISCOVERY_INTERVAL_SECS));
+            }
+        })
+    }
+
+    /// One round: ask peers for addresses, then dial at most one address, either to keep
+    /// the connection or only to check that a node answers there.
+    fn discovery_round(server: &Arc<Self>) {
+        let Some(d) = &server.discovery else { return };
+        server.ask_for_addresses(d);
+        if server.discovery_may_dial() {
+            let now = unix_now();
+            let connected: HashSet<SocketAddr> = server
+                .connected_addresses
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .map(|a| SocketAddr::new(remote_ip(a), a.port()))
+                .collect();
+            // On devnet all nodes may share one IP, so only the exact address counts there.
+            let by_ip = server.node.network() != NetworkMode::Devnet;
+            let ips: HashSet<IpAddr> = connected.iter().map(|a| a.ip()).collect();
+            let groups: HashSet<[u8; 5]> = server
+                .discovered_addresses()
+                .iter()
+                .map(|a| discovery::net_group(a.ip()))
+                .collect();
+            let mut target = None;
+            {
+                let book = d.book.lock().unwrap_or_else(|e| e.into_inner());
+                if d.links.load(Ordering::Relaxed) < MAX_DISCOVERED_PEERS {
+                    target = book
+                        .pick_to_connect(now, |a| {
+                            connected.contains(a)
+                                || server.is_banned(a)
+                                || (by_ip
+                                    && (ips.contains(&a.ip())
+                                        || groups.contains(&discovery::net_group(a.ip()))))
+                        })
+                        .map(|a| (a, true));
+                }
+                if target.is_none() {
+                    target = book
+                        .pick_to_check(now, |a| connected.contains(a) || server.is_banned(a))
+                        .map(|a| (a, false));
+                }
+            }
+            if let Some((addr, keep)) = target {
+                if Self::dial_discovered(server, d, addr, keep).is_err() {
+                    d.book.lock().unwrap_or_else(|e| e.into_inner()).mark_failed(addr, now);
+                }
+            }
+        }
+        d.save();
+    }
+
+    /// Until our chain is up to date, a working `--peer` connection does the sync alone,
+    /// exactly as without discovery. Without one, discovered nodes are the fallback.
+    fn discovery_may_dial(&self) -> bool {
+        if self.outbound_count.load(Ordering::Relaxed) == 0 {
+            return true;
+        }
+        let storage = self.node.storage();
+        matches!(storage.tip(), Ok(Some(tip)) if storage.is_recent_tip(&tip).unwrap_or(false))
+    }
+
+    /// Addresses of the open connections to discovered nodes.
+    fn discovered_addresses(&self) -> Vec<SocketAddr> {
+        let peers = self.peers.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        peers
+            .iter()
+            .filter(|p| p.kind == PeerKind::Discovered)
+            .filter_map(|p| p.write_stream.lock().ok()?.peer_addr().ok())
+            .collect()
+    }
+
+    /// Send `GetAddr` to the nodes we dialed (never to inbound peers: whoever dials us
+    /// could otherwise feed us addresses at will).
+    fn ask_for_addresses(&self, d: &Discovery) {
+        let full = d.links.load(Ordering::Relaxed) >= MAX_DISCOVERED_PEERS;
+        let interval = if full { GET_ADDR_INTERVAL_FULL_SECS } else { GET_ADDR_INTERVAL_SECS };
+        let peers = self.peers.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for peer in peers.iter().filter(|p| p.kind != PeerKind::Inbound) {
+            let Some(info) = peer.discovery.get() else { continue };
+            {
+                let mut asked = peer.addr_asked.lock().unwrap_or_else(|e| e.into_inner());
+                if asked.is_some_and(|t| t.elapsed() < Duration::from_secs(interval)) {
+                    continue;
+                }
+                *asked = Some(Instant::now());
+            }
+            // Still connected, so this address is still good.
+            let addr = peer.write_stream.lock().ok().and_then(|s| s.peer_addr().ok());
+            if let (Some(addr), true) = (addr, info.listen_port > 0 && info.nonce != d.info.nonce) {
+                d.book.lock().unwrap_or_else(|e| e.into_inner()).mark_good(addr, unix_now());
+            }
+            peer.addr_expected.store(true, Ordering::Relaxed);
+            peer.send_or_close(&P2pMessage::GetAddr);
+        }
+    }
+
+    /// Dial a discovered address. `keep`: stay connected; otherwise only complete the
+    /// handshake (which proves that a node of our network answers there) and hang up.
+    fn dial_discovered(
+        server: &Arc<Self>,
+        d: &Discovery,
+        addr: SocketAddr,
+        keep: bool,
+    ) -> Result<(), P2pError> {
+        let stream = TcpStream::connect_timeout(
+            &addr,
+            Duration::from_secs(DISCOVERY_CONNECT_TIMEOUT_SECS),
+        )?;
+        let peer = Arc::new(Peer::new(stream, PeerKind::Discovered)?);
+        if !keep {
+            let checked = Self::perform_handshake(server, &peer, true, addr)
+                .and_then(|_| server.note_discovery(&peer, addr));
+            peer.close();
+            return checked;
+        }
+        let new = server
+            .connected_addresses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(addr);
+        if !new {
+            peer.close(); // the reconnect loop was faster
+            return Ok(());
+        }
+        let links = d.links.fetch_add(1, Ordering::Relaxed) + 1;
+        eprintln!("p2p: discovery: connecting to {addr} ({links} of up to {MAX_DISCOVERED_PEERS})");
+        Arc::clone(server).spawn_outbound(peer, addr);
+        Ok(())
+    }
+
+    /// Update the address book after a completed handshake. An error means that a
+    /// discovered connection must be closed; `--peer` and inbound ones never fail here.
+    fn note_discovery(&self, peer: &Peer, addr: SocketAddr) -> Result<(), P2pError> {
+        let Some(d) = &self.discovery else { return Ok(()) };
+        let info = peer.discovery.get().copied();
+        let mut book = d.book.lock().unwrap_or_else(|e| e.into_inner());
+        if peer.kind == PeerKind::Inbound {
+            // A candidate only: it is shared after we have reached it ourselves.
+            if let Some(info) = info.filter(|i| i.listen_port > 0 && i.nonce != d.info.nonce) {
+                book.add(SocketAddr::new(remote_ip(&addr), info.listen_port));
+            }
+            return Ok(());
+        }
+        match info {
+            Some(info) if info.nonce == d.info.nonce => book.mark_own(addr),
+            Some(info) if info.listen_port > 0 => {
+                book.mark_good(addr, unix_now());
+                return Ok(());
+            }
+            _ => book.forget(addr),
+        }
+        if peer.kind == PeerKind::Discovered {
+            return Err(P2pError::NotAPeer);
+        }
+        Ok(())
     }
 
     /// Background reconnect loop: periodically (re)connects to configured outbound peers.
@@ -837,21 +1163,14 @@ impl P2pServer {
                         continue;
                     }
 
-                    // A read timeout shorter than the handshake deadline lets the
-                    // handshake deadline fire on a silent peer (reads return TimedOut
-                    // and the deadline is re-checked) instead of blocking forever.
-                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-                    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(PEER_IO_TIMEOUT_SECS)));
-                    let write_stream = stream.try_clone().expect("tcp stream clone");
                     let server = Arc::clone(&self);
-                    let peer = Arc::new(Peer {
-                        read_stream: Mutex::new(stream),
-                        write_stream: Mutex::new(write_stream),
-                        score: Mutex::new(0),
-                        rate_limit: Mutex::new(TokenBucket::new()),
-                        connected_at: Instant::now(),
-                        best_height: AtomicU64::new(0),
-                    });
+                    let peer = match Peer::new(stream, PeerKind::Inbound) {
+                        Ok(peer) => Arc::new(peer),
+                        Err(e) => {
+                            eprintln!("p2p: dropped inbound {addr}: {e}");
+                            continue;
+                        }
+                    };
                     {
                         let mut addrs = self
                             .connected_addresses
@@ -907,6 +1226,8 @@ impl P2pServer {
         // Phase 1: handshake. The peer is not yet registered in `peers`, so it cannot
         // gossip or request blocks until both VerAcks have been exchanged.
         let handshake = Self::perform_handshake(&server, &peer, is_dialer, peer_addr)?;
+
+        server.note_discovery(&peer, peer_addr)?;
 
         // Phase 2: admit to gossip and, if the peer is ahead, initiate a sync.
         peer.best_height.store(handshake.peer_best_height, Ordering::Relaxed);
@@ -1163,6 +1484,54 @@ impl P2pServer {
                         blocks_in_batch = 0;
                     }
                 }
+                P2pMessage::GetAddr => {
+                    let Some(d) = &server.discovery else { continue };
+                    {
+                        let mut last = peer.addr_answered.lock().unwrap_or_else(|e| e.into_inner());
+                        if last.is_some_and(|t| {
+                            t.elapsed() < Duration::from_secs(ADDR_REPLY_INTERVAL_SECS)
+                        }) {
+                            continue;
+                        }
+                        *last = Some(Instant::now());
+                    }
+                    let addrs = d
+                        .book
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .share(remote_ip(&peer_addr), unix_now());
+                    let addrs = addrs.iter().map(|a| a.to_string()).collect();
+                    Self::send_message(&peer.write_stream, &P2pMessage::Addr { addrs })?;
+                }
+                P2pMessage::Addr { addrs } => {
+                    if !peer.addr_expected.swap(false, Ordering::Relaxed) {
+                        let score = Self::record_misbehaviour(
+                            &peer,
+                            SCORE_UNSOLICITED_ADDR,
+                            &server,
+                            peer_addr,
+                        );
+                        if score >= BAN_THRESHOLD {
+                            return Err(P2pError::Banned);
+                        }
+                        continue;
+                    }
+                    if addrs.len() > MAX_ADDRS_PER_MESSAGE {
+                        Self::record_misbehaviour(&peer, SCORE_MALFORMED_MESSAGE, &server, peer_addr);
+                        return Err(P2pError::Json(SerdeError::custom("too many addresses")));
+                    }
+                    if let Some(d) = &server.discovery {
+                        let mut book = d.book.lock().unwrap_or_else(|e| e.into_inner());
+                        let new = addrs
+                            .iter()
+                            .filter_map(|a| a.parse::<SocketAddr>().ok())
+                            .filter(|a| book.add(*a))
+                            .count();
+                        if new > 0 {
+                            eprintln!("p2p: discovery: learned {new} new address(es)");
+                        }
+                    }
+                }
                 P2pMessage::Tx { tx } => {
                     let txid = tx.txid();
 
@@ -1322,6 +1691,7 @@ impl P2pServer {
             chain_id: hex::encode(our_chain_id),
             best_height: local_best_height,
             user_agent,
+            discovery: server.discovery.as_ref().map(|d| d.info),
         };
 
         let deadline = Instant::now() + Duration::from_secs(HANDSHAKE_DEADLINE_SECS);
@@ -1348,6 +1718,7 @@ impl P2pServer {
                     return Err(e);
                 }
             };
+            peer.remember_offer(&peer_version);
             Self::send_message(&peer.write_stream, &P2pMessage::VerAck)?;
             let verack = Self::read_handshake_message_scored(
                 peer,
@@ -1381,6 +1752,7 @@ impl P2pServer {
                 }
             };
             Self::send_message(&peer.write_stream, &our_version)?;
+            peer.remember_offer(&peer_version);
             Self::send_message(&peer.write_stream, &P2pMessage::VerAck)?;
             let verack = Self::read_handshake_message_scored(
                 peer,
@@ -1415,6 +1787,7 @@ impl P2pServer {
             chain_id,
             best_height,
             user_agent,
+            discovery: _,
         } = version
         else {
             return Err(P2pError::UnexpectedMessage {
@@ -1493,6 +1866,8 @@ impl P2pServer {
             P2pMessage::GetBlocks { .. } => "GetBlocks",
             P2pMessage::Block { .. } => "Block",
             P2pMessage::Tx { .. } => "Tx",
+            P2pMessage::GetAddr => "GetAddr",
+            P2pMessage::Addr { .. } => "Addr",
         }
     }
 
@@ -1756,7 +2131,7 @@ impl P2pServer {
                 continue;
             }
             peer_count += 1;
-            let _ = Self::send_message(&peer.write_stream, &msg);
+            peer.send_or_close(&msg);
         }
         drop(peers);
         eprintln!(
@@ -1773,7 +2148,7 @@ impl P2pServer {
         let peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
         let peer_count = peers.len();
         for peer in peers.iter() {
-            let _ = Self::send_message(&peer.write_stream, &msg);
+            peer.send_or_close(&msg);
         }
         drop(peers);
         eprintln!(
@@ -1798,7 +2173,7 @@ impl P2pServer {
                 continue;
             }
             peer_count += 1;
-            let _ = Self::send_message(&peer.write_stream, &msg);
+            peer.send_or_close(&msg);
         }
         drop(peers);
         eprintln!(
@@ -3044,6 +3419,7 @@ mod tests {
             chain_id: chain_id.to_string(),
             best_height,
             user_agent: user_agent.to_string(),
+            discovery: None,
         }
     }
 
@@ -3205,6 +3581,7 @@ mod tests {
                 chain_id: cid,
                 best_height: 0,
                 user_agent: "test-agent".to_string(),
+                discovery: None,
             },
         );
 
@@ -3512,6 +3889,7 @@ mod tests {
             chain_id: cid.clone(),
             best_height: 0,
             user_agent: "test-agent".to_string(),
+            discovery: None,
         };
         for _ in 0..501 {
             send_raw_best_effort(&mut conn, &version_msg);
@@ -3647,6 +4025,7 @@ mod tests {
                 chain_id: cid,
                 best_height: 0,
                 user_agent: "test-agent".to_string(),
+                discovery: None,
             },
         );
 
@@ -5175,5 +5554,259 @@ mod tests {
         drop(conn);
         alice_server.stop();
         let _ = h.join();
+    }
+
+    // ---- Peer discovery ----
+
+    /// Devnet server with discovery on, dialing `peers`; its accept loop is running.
+    fn discovery_server(node: &Arc<ChainNode>, peers: Vec<SocketAddr>, file: Option<PathBuf>) -> Arc<P2pServer> {
+        let peers = peers.into_iter().map(PeerTarget::Addr).collect();
+        let server = P2pServer::start(p2p_bind_addr(0), Arc::clone(node), peers).unwrap();
+        run_server(server.with_discovery(file))
+    }
+
+    fn run_server(server: P2pServer) -> Arc<P2pServer> {
+        let server = Arc::new(server);
+        let accept = Arc::clone(&server);
+        thread::spawn(move || { let _ = P2pServer::accept_loop(accept); });
+        server
+    }
+
+    fn wait_until(what: &str, ok: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ok() {
+            assert!(Instant::now() < deadline, "timed out: {what}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn knows(server: &P2pServer, addr: &SocketAddr) -> bool {
+        server.discovery.as_ref().unwrap().book.lock().unwrap().contains(addr)
+    }
+
+    fn shares(server: &P2pServer) -> Vec<SocketAddr> {
+        let d = server.discovery.as_ref().unwrap();
+        let list = d.book.lock().unwrap().share("127.0.0.1".parse().unwrap(), unix_now());
+        list
+    }
+
+    fn peer_count(server: &P2pServer) -> usize {
+        server.peers.lock().unwrap().len()
+    }
+
+    /// Make both nodes of `pair` treat their (old, fixed) genesis tip as recent.
+    fn recent_tip(pair: &Pair) {
+        for node in [&pair.alice, &pair.bob] {
+            node.storage().set_clock_override(Some(1_700_000_010));
+        }
+    }
+
+    fn version_with(pair: &Pair, discovery: Option<DiscoveryInfo>) -> P2pMessage {
+        let chain_id = hex::encode(pair.alice.storage().chain_id().unwrap().unwrap());
+        let genesis = hex::encode(pair.alice.storage().tip().unwrap().unwrap().hash);
+        let mut msg = make_version_msg(0, "devnet", &genesis, &chain_id, "test-agent");
+        if let P2pMessage::Version { discovery: d, .. } = &mut msg {
+            *d = discovery;
+        }
+        msg
+    }
+
+    /// Accept one connection as a scripted listener and complete the handshake.
+    fn scripted_listener(listener: &TcpListener, version: &P2pMessage) -> (TcpStream, P2pMessage) {
+        let (mut conn, _) = listener.accept().unwrap();
+        let theirs = read_raw(&mut conn);
+        send_raw(&mut conn, version);
+        send_raw(&mut conn, &P2pMessage::VerAck);
+        assert_eq!(read_raw(&mut conn), P2pMessage::VerAck);
+        (conn, theirs)
+    }
+
+    #[test]
+    fn version_message_stays_compatible_with_released_nodes() {
+        // The message type as released before discovery.
+        #[derive(Debug, Deserialize)]
+        #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
+        enum ReleasedMessage {
+            Version { protocol_version: u32, best_height: u64, user_agent: String },
+        }
+        let pair = Pair::new();
+        let offer = DiscoveryInfo { listen_port: 9333, nonce: u64::MAX };
+        let json = serde_json::to_string(&version_with(&pair, Some(offer))).unwrap();
+        let ReleasedMessage::Version { protocol_version, best_height, user_agent } =
+            serde_json::from_str(&json).expect("a released node reads the new Version");
+        assert_eq!((protocol_version, best_height, user_agent.as_str()), (2, 0, "test-agent"));
+
+        // Discovery off: byte for byte what released nodes send, and it can be read back.
+        let old = version_with(&pair, None);
+        let json = serde_json::to_string(&old).unwrap();
+        assert!(!json.contains("discovery"));
+        assert_eq!(serde_json::from_str::<P2pMessage>(&json).unwrap(), old);
+    }
+
+    #[test]
+    fn nodes_without_the_offer_never_get_discovery_messages() {
+        let pair = Pair::new();
+        recent_tip(&pair);
+        let listener = TcpListener::bind(p2p_bind_addr(0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = discovery_server(&pair.alice, vec![addr], None);
+        P2pServer::connect_configured_peers(Arc::clone(&server)).unwrap();
+        let (mut conn, theirs) = scripted_listener(&listener, &version_with(&pair, None));
+        assert!(matches!(theirs, P2pMessage::Version { discovery: Some(_), .. }));
+        wait_until("peer admitted", || peer_count(&server) == 1);
+        P2pServer::discovery_round(&server);
+        conn.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        let mut byte = [0u8; 1];
+        assert!(conn.read(&mut byte).is_err(), "silence: a released node would hang up on GetAddr");
+        assert!(!knows(&server, &addr), "a node that did not offer discovery is not listed");
+        assert_eq!(peer_count(&server), 1);
+        server.stop();
+    }
+
+    #[test]
+    fn nodes_find_each_other_through_a_seed_and_survive_without_it() {
+        let pair = Pair::new();
+        recent_tip(&pair);
+        let file = pair.dir_a.join("peers.json");
+        let seed = discovery_server(&pair.alice, vec![], None);
+        let seed_addr = seed.local_addr().unwrap();
+        let b = discovery_server(&pair.bob, vec![seed_addr], None);
+        let b_addr = b.local_addr().unwrap();
+        P2pServer::connect_configured_peers(Arc::clone(&b)).unwrap();
+        wait_until("seed heard of b", || knows(&seed, &b_addr));
+        assert!(shares(&seed).is_empty(), "not shared before the seed reached it itself");
+        P2pServer::discovery_round(&seed);
+        wait_until("seed verified b", || shares(&seed) == vec![b_addr]);
+
+        let c = discovery_server(&pair.bob, vec![seed_addr], Some(file.clone()));
+        P2pServer::connect_configured_peers(Arc::clone(&c)).unwrap();
+        wait_until("c is connected to the seed", || peer_count(&c) == 1);
+        P2pServer::discovery_round(&c); // asks the seed
+        wait_until("c learned b", || knows(&c, &b_addr));
+        P2pServer::discovery_round(&c); // dials b
+        wait_until("c is connected to b too", || shares(&c).contains(&b_addr));
+        assert_eq!(c.outbound_count.load(Ordering::Relaxed), 1, "uses no --peer slot");
+        assert_eq!(c.discovery.as_ref().unwrap().links.load(Ordering::Relaxed), 1);
+
+        // A restart remembers b, without any --peer and without the seed.
+        *c.discovery.as_ref().unwrap().last_save.lock().unwrap() = None;
+        c.discovery.as_ref().unwrap().book.lock().unwrap().mark_good(b_addr, unix_now());
+        c.discovery.as_ref().unwrap().save();
+        seed.stop();
+        c.stop();
+        let again = discovery_server(&pair.alice, vec![], Some(file));
+        assert!(knows(&again, &b_addr));
+        for _ in 0..2 {
+            P2pServer::discovery_round(&again);
+        }
+        wait_until("connected again", || peer_count(&again) >= 1);
+        again.stop();
+        b.stop();
+    }
+
+    #[test]
+    fn unreachable_and_opted_out_nodes_are_never_shared() {
+        let pair = Pair::new();
+        recent_tip(&pair);
+        let seed = discovery_server(&pair.alice, vec![], None);
+        let seed_addr = seed.local_addr().unwrap();
+
+        // Behind a closed router: offers a port on which nobody answers.
+        let closed = { TcpListener::bind(p2p_bind_addr(0)).unwrap().local_addr().unwrap() };
+        let mut conn = TcpStream::connect(seed_addr).unwrap();
+        let offer = DiscoveryInfo { listen_port: closed.port(), nonce: 7 };
+        send_raw(&mut conn, &version_with(&pair, Some(offer)));
+        let _ = read_raw(&mut conn);
+        let _ = read_raw(&mut conn);
+        send_raw(&mut conn, &P2pMessage::VerAck);
+        wait_until("candidate noted", || knows(&seed, &closed));
+        P2pServer::discovery_round(&seed);
+        assert!(shares(&seed).is_empty());
+        assert_eq!(peer_count(&seed), 1, "its own connection is not affected");
+        send_raw(&mut conn, &P2pMessage::GetAddr);
+        assert_eq!(read_raw(&mut conn), P2pMessage::Addr { addrs: vec![] });
+
+        // --no-discovery: not even a candidate, also when dialed.
+        let private = run_server(
+            P2pServer::start(p2p_bind_addr(0), Arc::clone(&pair.bob), vec![PeerTarget::Addr(seed_addr)]).unwrap(),
+        );
+        P2pServer::connect_configured_peers(Arc::clone(&private)).unwrap();
+        wait_until("private node connected", || peer_count(&seed) == 2 && peer_count(&private) == 1);
+        let private_addr = private.local_addr().unwrap();
+        assert!(!knows(&seed, &private_addr));
+        let d = seed.discovery.as_ref().unwrap();
+        d.book.lock().unwrap().add(private_addr);
+        assert!(P2pServer::dial_discovered(&seed, d, private_addr, false).is_err());
+        assert!(!knows(&seed, &private_addr));
+        private.stop();
+        seed.stop();
+    }
+
+    #[test]
+    fn a_node_never_lists_itself() {
+        let pair = Pair::new();
+        let server = discovery_server(&pair.alice, vec![], None);
+        let own = server.local_addr().unwrap();
+        let d = server.discovery.as_ref().unwrap();
+        assert!(d.book.lock().unwrap().add(own));
+        assert!(P2pServer::dial_discovered(&server, d, own, false).is_err());
+        assert!(!knows(&server, &own));
+        assert!(!d.book.lock().unwrap().add(own));
+        server.stop();
+    }
+
+    #[test]
+    fn unasked_and_oversized_address_lists_are_penalised() {
+        let pair = Pair::new();
+        let offer = Some(DiscoveryInfo { listen_port: 0, nonce: 7 });
+        // Unasked: ignored, and the sender is banned if it goes on.
+        let server = discovery_server(&pair.alice, vec![], None);
+        let mut conn = TcpStream::connect(server.local_addr().unwrap()).unwrap();
+        send_raw(&mut conn, &version_with(&pair, offer));
+        let _ = read_raw(&mut conn);
+        let _ = read_raw(&mut conn);
+        send_raw(&mut conn, &P2pMessage::VerAck);
+        for _ in 0..BAN_THRESHOLD / SCORE_UNSOLICITED_ADDR {
+            send_raw_best_effort(&mut conn, &P2pMessage::Addr { addrs: vec!["127.0.0.1:20000".into()] });
+        }
+        wait_until("banned", || server.is_banned(&conn.local_addr().unwrap()));
+        assert!(!knows(&server, &"127.0.0.1:20000".parse().unwrap()));
+        server.stop();
+
+        // Asked for, but too long: dropped as a whole. Junk entries alone are skipped.
+        for (count, kept) in [(MAX_ADDRS_PER_MESSAGE, true), (MAX_ADDRS_PER_MESSAGE + 1, false)] {
+            let listener = TcpListener::bind(p2p_bind_addr(0)).unwrap();
+            let server = discovery_server(&pair.alice, vec![listener.local_addr().unwrap()], None);
+            P2pServer::connect_configured_peers(Arc::clone(&server)).unwrap();
+            let (mut conn, _) = scripted_listener(&listener, &version_with(&pair, offer));
+            wait_until("admitted", || peer_count(&server) == 1);
+            P2pServer::discovery_round(&server);
+            assert_eq!(read_raw(&mut conn), P2pMessage::GetAddr);
+            let mut addrs = vec!["junk".to_string(); count - 1];
+            addrs.push("127.0.0.1:20000".into());
+            send_raw(&mut conn, &P2pMessage::Addr { addrs });
+            if kept {
+                wait_until("learned", || knows(&server, &"127.0.0.1:20000".parse().unwrap()));
+            } else {
+                wait_until("dropped", || peer_count(&server) == 0);
+                assert!(!knows(&server, &"127.0.0.1:20000".parse().unwrap()));
+            }
+            server.stop();
+        }
+    }
+
+    #[test]
+    fn first_sync_uses_only_the_configured_peer_while_it_is_connected() {
+        let pair = Pair::new();
+        let seed = discovery_server(&pair.alice, vec![], None);
+        let server = discovery_server(&pair.bob, vec![seed.local_addr().unwrap()], None);
+        pair.bob.storage().set_clock_override(Some(1_700_000_000 + crate::FINALITY_TIP_MAX_AGE_SECS + 1));
+        assert!(server.discovery_may_dial(), "seed unreachable: discovered nodes are the fallback");
+        P2pServer::connect_configured_peers(Arc::clone(&server)).unwrap();
+        assert!(!server.discovery_may_dial(), "syncing from the seed as before");
+        pair.bob.storage().set_clock_override(Some(1_700_000_010));
+        assert!(server.discovery_may_dial(), "up to date");
+        seed.stop();
+        server.stop();
     }
 }

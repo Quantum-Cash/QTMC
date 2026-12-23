@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod discovery;
 pub mod node;
 pub mod p2p;
 pub mod pow;
