@@ -77,7 +77,14 @@ Use one or more as `--peer`. More seeds will be added here as the network grows.
 
 ### Upgrading
 
-**v0.1.8 (recommended for every node).** Nodes now find each other: see
+**v0.1.9 (important for every node: please update).** Fixes a bug that could stop a node from
+following the chain. A specially altered copy of a valid block could make a node refuse the genuine
+block, and everything built on it, permanently. No coins could be stolen or created. The node now
+refuses only the altered copy. A node that was already stuck forgets the wrong mark when it restarts
+on this version, then syncs normally. No consensus rule, block, transaction or P2P message format
+changed: rebuild and restart on your existing data directory.
+
+**v0.1.8.** Nodes now find each other: see
 [Finding other nodes](#finding-other-nodes). Before, a node knew only its `--peer` addresses, so it
 was cut off when the seed was down. **If port 9333 is reachable from the internet, your node's IP
 address is now passed on to other nodes**; `--no-discovery` turns this off. Earlier versions keep

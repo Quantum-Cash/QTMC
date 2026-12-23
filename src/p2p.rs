@@ -2367,7 +2367,14 @@ mod tests {
     };
     use fips204::traits::{SerDes, Signer};
     use std::net::SocketAddr;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::Duration;
+
+    /// Unique within this process, for temporary folder names. A clock reading is not:
+    /// two parallel tests can get the same one and then fail to open the same database.
+    fn unique_number() -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
 
     /// Shared-genesis test fixture: two ChainNodes backed by separate storages that both
     /// applied the same genesis block, so they share a chain_id.
@@ -2397,7 +2404,7 @@ mod tests {
                     "qtmc_p2p_pair_{}_{}_{}",
                     prefix,
                     std::process::id(),
-                    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+                    unique_number()
                 ));
                 let _ = std::fs::remove_dir_all(&dir);
                 std::fs::create_dir_all(&dir).expect("create test dir");
@@ -3193,7 +3200,7 @@ mod tests {
         let dir_b = std::env::temp_dir().join(format!(
             "qtmc_p2p_empty_bob_{}_{}",
             std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            unique_number()
         ));
         let _ = std::fs::remove_dir_all(&dir_b);
         std::fs::create_dir_all(&dir_b).expect("create bob dir");
@@ -3320,7 +3327,7 @@ mod tests {
         let dir_b = std::env::temp_dir().join(format!(
             "qtmc_p2p_sync_bob_{}_{}",
             std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            unique_number()
         ));
         let _ = std::fs::remove_dir_all(&dir_b);
         std::fs::create_dir_all(&dir_b).expect("create bob dir");
@@ -4058,7 +4065,7 @@ mod tests {
                 "qtmc_p2p_triple_{}_{}_{}",
                 tag,
                 std::process::id(),
-                SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+                unique_number()
             ));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).expect("create test dir");
@@ -5808,5 +5815,345 @@ mod tests {
         assert!(server.discovery_may_dial(), "up to date");
         seed.stop();
         server.stop();
+    }
+
+    /// Over real sockets: a peer sends an altered copy of a block (last transaction
+    /// repeated, same hash) before the genuine one arrives. The node must refuse the copy,
+    /// drop that peer, and still take the genuine block from another peer.
+    #[test]
+    fn altered_block_from_one_peer_does_not_block_the_genuine_one() {
+        let pair = Pair::new();
+        let chain_id = pair.alice.storage().chain_id().unwrap().unwrap();
+        let genesis_hash = pair.alice.storage().tip().unwrap().unwrap().hash;
+        let keys = crate::node::devnet_founder_keypairs();
+        for founder in 0..2 {
+            let (_, pk, sk) = &keys[founder];
+            let from = founder_genesis_outpoint(&pair.alice, founder);
+            let tx = sign_spend_tx(chain_id, from, pk, sk, &keys[2].0, crate::COIN_UNIT);
+            pair.alice.submit_tx(tx).expect("alice accepts tx");
+        }
+        pair.alice.mine_next_block(&keys[3].0, &AtomicBool::new(false)).expect("alice mines");
+        let block = pair.alice.storage().get_block_by_height(1).unwrap().unwrap();
+        assert_eq!(block.transactions.len(), 3);
+        let mut altered = block.clone();
+        altered.transactions.push(block.transactions[2].clone());
+        assert_eq!(altered.hash(), block.hash());
+
+        let server = Arc::new(
+            P2pServer::start("127.0.0.1:0".parse().unwrap(), Arc::clone(&pair.bob), vec![])
+                .expect("bob server"),
+        );
+        let addr = server.local_addr().unwrap();
+        let acc = Arc::clone(&server);
+        let h = thread::spawn(move || { let _ = P2pServer::accept_loop(acc); });
+        let (cid, gen) = (hex::encode(chain_id), hex::encode(genesis_hash));
+
+        let mut bad = TcpStream::connect(addr).expect("connect");
+        complete_inbound_handshake(&mut bad, &cid, &gen);
+        send_raw(&mut bad, &P2pMessage::Block { block: crate::node::BlockView::from_block(&altered) });
+        // The node closes the connection once it has refused the copy.
+        bad.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut rest = Vec::new();
+        match std::io::Read::read_to_end(&mut bad, &mut rest) {
+            Ok(_) => {}
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset, "{e}"),
+        }
+        assert_eq!(pair.bob.storage().tip_height().unwrap(), Some(0));
+
+        let mut honest = TcpStream::connect(addr).expect("connect");
+        complete_inbound_handshake(&mut honest, &cid, &gen);
+        send_raw(&mut honest, &P2pMessage::Block { block: crate::node::BlockView::from_block(&block) });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pair.bob.storage().tip_height().unwrap() != Some(1) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(pair.bob.storage().tip().unwrap().unwrap().hash, block.hash());
+
+        server.stop();
+        let _ = h.join();
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Random-data tests. Short by default and repeatable: a failure prints its seed.
+    // QTMC_RANDOM_SEED=<n> repeats a run, QTMC_RANDOM_ROUNDS=<n> makes it longer.
+    // ---------------------------------------------------------------------------------
+
+    /// Small repeatable generator (splitmix64); test data only.
+    struct TestRng(u64);
+
+    impl TestRng {
+        fn from_env(test: &str) -> Self {
+            let seed = env_u64("QTMC_RANDOM_SEED", 1);
+            eprintln!("{test}: QTMC_RANDOM_SEED={seed}");
+            Self(seed)
+        }
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+        /// Mostly edge values, sometimes any value.
+        fn number(&mut self) -> u64 {
+            const EDGES: [u64; 8] = [0, 1, 2, 255, u32::MAX as u64, i64::MAX as u64, u64::MAX - 1, u64::MAX];
+            match self.below(EDGES.len() + 2) {
+                i if i < EDGES.len() => EDGES[i],
+                _ => self.next(),
+            }
+        }
+    }
+
+    fn env_u64(name: &str, default: u64) -> u64 {
+        match std::env::var(name) {
+            Ok(v) => v.parse().unwrap_or_else(|_| panic!("{name} must be a number, got '{v}'")),
+            Err(_) => default,
+        }
+    }
+
+    /// Overwrite, delete, insert or repeat some bytes, or cut the end off.
+    fn damage_bytes(rng: &mut TestRng, bytes: &mut Vec<u8>) {
+        for _ in 0..=rng.below(3) {
+            if bytes.is_empty() {
+                return;
+            }
+            let at = rng.below(bytes.len());
+            match rng.below(5) {
+                0 => bytes[at] = rng.next() as u8,
+                1 => { bytes.remove(at); }
+                2 => bytes.insert(at, b"0123456789\"{}[],:-ef"[rng.below(20)]),
+                3 => {
+                    let end = (at + rng.below(200)).min(bytes.len());
+                    let part = bytes[at..end].to_vec();
+                    bytes.splice(at..at, part);
+                }
+                _ => bytes.truncate(at),
+            }
+        }
+    }
+
+    fn damage_tx(rng: &mut TestRng, tx: &mut Transaction) {
+        let (inputs, outputs) = (tx.inputs.len(), tx.outputs.len());
+        match rng.below(10) {
+            0 => tx.version = rng.number() as u32,
+            1 => tx.outputs.clear(),
+            2 if outputs > 0 => tx.outputs[rng.below(outputs)].value = rng.number(),
+            3 if outputs > 0 => tx.outputs[rng.below(outputs)].unlock_height = rng.number(),
+            4 if outputs > 0 => tx.outputs[rng.below(outputs)].address = "qtmc1\u{e9}".repeat(rng.below(4)),
+            5 if outputs > 0 => tx.outputs.push(tx.outputs[0].clone()),
+            6 if inputs > 0 => tx.inputs.push(tx.inputs[0].clone()),
+            7 if inputs > 0 => tx.inputs[0].prev_out.vout = rng.number() as u32,
+            8 if inputs > 0 => {
+                let sig = &mut tx.inputs[0].signature;
+                let at = rng.below(sig.len());
+                if rng.below(2) == 0 { sig[at] ^= 1 } else { sig.truncate(at) }
+            }
+            9 if inputs > 0 => {
+                let key = &mut tx.inputs[0].public_key;
+                key.truncate(rng.below(key.len()));
+            }
+            _ => tx.chain_id[0] ^= 1,
+        }
+    }
+
+    fn damage_block(rng: &mut TestRng, block: &mut Block) {
+        let txs = block.transactions.len();
+        match rng.below(12) {
+            // Repeat the tail: some of these keep the block hash (CVE-2012-2459).
+            0..=2 => {
+                let tail = 1 + rng.below(txs);
+                block.transactions.extend_from_within(txs - tail..);
+            }
+            3 => { block.transactions.remove(rng.below(txs)); }
+            4 => block.transactions.swap(0, txs - 1),
+            5 => block.header.version = rng.number() as u32,
+            6 => block.header.height = rng.number(),
+            7 => block.header.timestamp = match rng.below(2) {
+                0 => rng.number(),
+                _ => block.header.timestamp - 60 + rng.below(120) as u64,
+            },
+            8 => block.header.target[rng.below(32)] = rng.next() as u8,
+            9 => block.header.prev_hash[0] ^= 1,
+            _ => {
+                let i = rng.below(txs);
+                damage_tx(rng, &mut block.transactions[i]);
+            }
+        }
+        // Half of them get a matching merkle root and new proof of work, so they reach the
+        // deeper checks. A few of those are valid rival blocks, which is fine.
+        if rng.below(2) == 0 {
+            block.header.merkle_root = crate::compute_merkle_root(&block.transactions);
+            let _ = grind_nonce(&mut block.header, 0, 2_000);
+        }
+    }
+
+    /// Bob receives Alice's chain with many damaged copies of every block and transaction
+    /// sent before each genuine one. Nothing may panic, every genuine block must be
+    /// accepted, and Bob must end with exactly Alice's chain and balances.
+    #[test]
+    fn random_damaged_blocks_never_stop_the_genuine_chain() {
+        const HEIGHTS: u64 = 8;
+        let mut rng = TestRng::from_env("random_damaged_blocks");
+        let copies = 40 * env_u64("QTMC_RANDOM_ROUNDS", 1);
+
+        let pair = Pair::new();
+        let chain_id = pair.alice.storage().chain_id().unwrap().unwrap();
+        let keys = crate::node::devnet_founder_keypairs();
+        let mut coins: Vec<_> = (0..keys.len()).map(|i| founder_genesis_outpoint(&pair.alice, i)).collect();
+        let mut blocks = Vec::new();
+        for height in 1..=HEIGHTS {
+            let mut txs = vec![Transaction {
+                version: 1,
+                chain_id,
+                inputs: vec![],
+                outputs: vec![TxOutput {
+                    value: block_subsidy(height),
+                    address: keys[0].0.clone(),
+                    unlock_height: 0,
+                }],
+            }];
+            // 1 to 8 transactions per block, so odd levels appear at every merkle depth.
+            for i in 0..(height as usize * 3) % 8 {
+                let (addr, pk, sk) = &keys[i];
+                let tx = sign_spend_tx(chain_id, coins[i].clone(), pk, sk, addr, (100 - height) * COIN_UNIT);
+                coins[i] = crate::OutPoint { txid: tx.txid(), vout: 0 };
+                txs.push(tx);
+            }
+            let storage = pair.alice.storage();
+            let timestamp = 1_700_000_000 + 30 * height;
+            let target = storage.next_block_requirements().unwrap().unwrap().target_for(timestamp);
+            let prev = storage.tip().unwrap().unwrap().hash;
+            let mut block = Block::new(1, height, prev, timestamp, target, 0, txs);
+            assert!(grind_nonce(&mut block.header, 0, 10_000_000), "devnet PoW is trivial");
+            storage.apply_block_at(&block, timestamp).expect("genuine block is valid");
+            blocks.push(block);
+        }
+
+        let bob = P2pServer::start("127.0.0.1:0".parse().unwrap(), Arc::clone(&pair.bob), vec![]).unwrap();
+        let view = crate::node::BlockView::from_block;
+        let (mut refused, mut same_hash) = (0u32, 0u32);
+        for (i, genuine) in blocks.iter().enumerate() {
+            // The last blocks arrive undamaged, so Alice's chain has the most work.
+            let copies = if i + 2 < blocks.len() { copies } else { 0 };
+            // Some damage changes nothing once decoded (chain_id is not sent, hex case, the
+            // informational `hash`): that is the genuine block, which must not arrive early.
+            let is_genuine = |b: &crate::node::BlockView| {
+                block_view_to_block(b, chain_id).is_ok_and(|b| b == *genuine)
+            };
+            for _ in 0..copies {
+                let mut copy = genuine.clone();
+                damage_block(&mut rng, &mut copy);
+                if !is_genuine(&view(&copy)) {
+                    let result = bob.accept_remote_block(&view(&copy));
+                    refused += result.is_err() as u32;
+                    if copy.hash() == genuine.hash() {
+                        same_hash += 1;
+                        assert!(result.is_err(), "damaged copy with the genuine hash was accepted");
+                    }
+                }
+
+                let mut frame = serde_json::to_vec(&P2pMessage::Block { block: view(genuine) }).unwrap();
+                damage_bytes(&mut rng, &mut frame);
+                if let Ok(P2pMessage::Block { block }) = serde_json::from_slice(&frame) {
+                    if !is_genuine(&block) {
+                        let _ = bob.accept_remote_block(&block);
+                    }
+                }
+
+                let mut tx = genuine.transactions[rng.below(genuine.transactions.len())].clone();
+                damage_tx(&mut rng, &mut tx);
+                let _ = pair.bob.submit_tx(tx);
+            }
+            bob.accept_remote_block(&view(genuine))
+                .unwrap_or_else(|e| panic!("genuine block {} refused: {e}", genuine.header.height));
+        }
+        assert!(refused > 0 && same_hash > 0, "refused {refused}, same hash {same_hash}");
+
+        assert_eq!(pair.bob.storage().tip().unwrap(), pair.alice.storage().tip().unwrap());
+        assert_eq!(
+            pair.bob.storage().total_minted_units().unwrap(),
+            pair.alice.storage().total_minted_units().unwrap()
+        );
+        for (addr, _, _) in &keys {
+            assert_eq!(
+                pair.bob.storage().get_balance(addr).unwrap(),
+                pair.alice.storage().get_balance(addr).unwrap()
+            );
+        }
+        // Whatever Bob let into his mempool can still be mined.
+        pair.bob.mine_next_block(&keys[0].0, &AtomicBool::new(false)).expect("bob mines");
+    }
+
+    /// Damaged frames over real sockets, before and after the handshake. Afterwards the
+    /// node must still answer a new peer.
+    #[test]
+    fn random_damaged_frames_leave_the_node_reachable() {
+        let mut rng = TestRng::from_env("random_damaged_frames");
+        let pair = Pair::new();
+        let gen = hex::encode(pair.bob.storage().tip().unwrap().unwrap().hash);
+        let cid = hex::encode(pair.bob.storage().chain_id().unwrap().unwrap());
+        let genesis = pair.bob.storage().get_block_by_height(0).unwrap().unwrap();
+        let block = crate::node::BlockView::from_block(&genesis);
+        let version = || make_version_msg(5, "devnet", &gen, &cid, "test-agent");
+        let messages = [
+            version(),
+            P2pMessage::VerAck,
+            P2pMessage::GetAddr,
+            P2pMessage::Addr { addrs: vec!["203.0.113.7:9333".into()] },
+            P2pMessage::GetBlocks { after_hash: gen.clone(), max_count: 500, locator: vec![gen.clone()] },
+            P2pMessage::BlockAnnounce { hash: gen.clone(), header: block.header.clone() },
+            P2pMessage::Tx { tx: genesis.transactions[0].clone() },
+            P2pMessage::Block { block },
+        ];
+        let server = Arc::new(
+            P2pServer::start("127.0.0.1:0".parse().unwrap(), Arc::clone(&pair.bob), vec![])
+                .expect("bob server"),
+        );
+        let addr = server.local_addr().unwrap();
+        let acc = Arc::clone(&server);
+        let h = thread::spawn(move || { let _ = P2pServer::accept_loop(acc); });
+
+        for round in 0..60 * env_u64("QTMC_RANDOM_ROUNDS", 1) {
+            let mut conn = TcpStream::connect(addr).expect("connect");
+            conn.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+            if round % 2 == 0 {
+                send_raw_best_effort(&mut conn, &version());
+                send_raw_best_effort(&mut conn, &P2pMessage::VerAck);
+            }
+            for _ in 0..=rng.below(4) {
+                let mut body = serde_json::to_vec(&messages[rng.below(messages.len())]).unwrap();
+                damage_bytes(&mut rng, &mut body);
+                // Usually the true length, sometimes a wrong one.
+                let len = if rng.below(4) == 0 { rng.number() as u32 } else { body.len() as u32 };
+                let _ = conn.write_all(&len.to_be_bytes());
+                let _ = conn.write_all(&body);
+            }
+        }
+
+        // The earlier connections need a moment to free their per-IP slots.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let answered = loop {
+            let mut conn = TcpStream::connect(addr).expect("connect");
+            conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            send_raw_best_effort(&mut conn, &version());
+            let mut len = [0u8; 4];
+            if conn.read_exact(&mut len).is_ok() {
+                let mut body = vec![0u8; u32::from_be_bytes(len) as usize];
+                conn.read_exact(&mut body).unwrap();
+                break matches!(serde_json::from_slice(&body), Ok(P2pMessage::Version { .. }));
+            }
+            if Instant::now() > deadline {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(100));
+        };
+        assert!(answered, "node no longer answers new peers");
+        assert_eq!(pair.bob.storage().tip_height().unwrap(), Some(0));
+
+        server.stop();
+        let _ = h.join();
     }
 }

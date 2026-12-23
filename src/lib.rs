@@ -334,15 +334,30 @@ impl Transaction {
 }
 
 /// Deterministic SHA-256 Merkle root over transaction IDs.
+///
+/// A level with an odd number of entries repeats its last one, so different transaction
+/// lists can share a root. Use [`merkle_root_and_mutation`] to detect such a list.
 pub fn compute_merkle_root(transactions: &[Transaction]) -> [u8; 32] {
+    merkle_root_and_mutation(transactions).0
+}
+
+/// Merkle root, and whether the list repeats transactions in a way that leaves the root
+/// unchanged (two equal entries paired at any level, as in Bitcoin's CVE-2012-2459).
+///
+/// Such a list has the same root, and so the same block hash, as the genuine shorter list:
+/// `[c, a, b, b]` and `[c, a, b]`. It is never valid (it spends the same inputs twice), but
+/// its hash must not be remembered as invalid, because the genuine block has that hash too.
+pub fn merkle_root_and_mutation(transactions: &[Transaction]) -> ([u8; 32], bool) {
     if transactions.is_empty() {
-        return [0u8; 32];
+        return ([0u8; 32], false);
     }
+    let mut mutated = false;
 
     let mut level: Vec<[u8; 32]> = transactions.iter().map(Transaction::txid).collect();
     while level.len() > 1 {
         let mut next_level = Vec::with_capacity(level.len().div_ceil(2));
         for pair in level.chunks(2) {
+            mutated |= pair.len() == 2 && pair[0] == pair[1];
             let left = pair[0];
             let right = if pair.len() == 2 { pair[1] } else { pair[0] };
             let mut hasher = Sha256::new();
@@ -353,7 +368,7 @@ pub fn compute_merkle_root(transactions: &[Transaction]) -> [u8; 32] {
         }
         level = next_level;
     }
-    level[0]
+    (level[0], mutated)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -800,6 +815,34 @@ mod tests {
             assert!(MAX_TX_BYTES > 0);
             assert!(MAX_BLOCK_TXS > 0);
             assert!(MAX_TX_BYTES >= ml_dsa_65::PK_LEN + ml_dsa_65::SIG_LEN);
+        }
+    }
+
+    /// Repeating the tail of an odd level keeps the root (CVE-2012-2459): each such copy is
+    /// flagged, and no list of distinct transactions is.
+    #[test]
+    fn merkle_mutation_is_detected_at_every_level() {
+        let tx = |n: u32| Transaction { version: n, chain_id: [0; 32], inputs: vec![], outputs: vec![] };
+        for n in 1..=33u32 {
+            let txs: Vec<Transaction> = (0..n).map(tx).collect();
+            let (root, mutated) = merkle_root_and_mutation(&txs);
+            assert_eq!(root, compute_merkle_root(&txs));
+            assert!(!mutated, "{n} distinct transactions");
+            for tail in 1..=n as usize {
+                let mut copy = txs.clone();
+                copy.extend_from_slice(&txs[txs.len() - tail..]);
+                let (copy_root, copy_mutated) = merkle_root_and_mutation(&copy);
+                if copy_root == root {
+                    assert!(copy_mutated, "{n} transactions, last {tail} repeated");
+                }
+            }
+        }
+        // Pinned cases: odd leaf level, and odd level above the leaves.
+        for (n, tail) in [(3usize, 1usize), (6, 2), (12, 4)] {
+            let txs: Vec<Transaction> = (0..n as u32).map(tx).collect();
+            let mut copy = txs.clone();
+            copy.extend_from_slice(&txs[n - tail..]);
+            assert_eq!(merkle_root_and_mutation(&copy), (compute_merkle_root(&txs), true));
         }
     }
 }

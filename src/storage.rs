@@ -18,7 +18,7 @@ use crate::pow::{
     POW_LIMIT,
 };
 use crate::{
-    block_subsidy, chain_id_from_genesis_hash, compute_merkle_root, COINBASE_MATURITY,
+    block_subsidy, chain_id_from_genesis_hash, merkle_root_and_mutation, COINBASE_MATURITY,
     derive_address, GENESIS_CHAIN_ID, is_valid_address, validate_spend, Block, BlockHeader,
     ConsensusError, MAX_BLOCK_BYTES, OutPoint, TxOutput, MAX_SUPPLY_UNITS, FINALITY_TIP_MAX_AGE_SECS,
     MAX_REORG_DEPTH,
@@ -147,6 +147,10 @@ pub enum StorageError {
     EmptyBlock,
     #[error("block merkle root mismatch")]
     InvalidMerkleRoot,
+    /// A copy of a block with repeated transactions and an unchanged merkle root. Says
+    /// nothing about the genuine block, which has the same hash.
+    #[error("copy of block {} repeats transactions without changing its hash", hex::encode(.0))]
+    MutatedBlock([u8; 32]),
     #[error("coinbase transaction must have no inputs and at least one output")]
     InvalidCoinbase,
     #[error("block timestamp {timestamp} is not after median-time-past {median_time_past}")]
@@ -181,8 +185,9 @@ pub enum StorageError {
 impl StorageError {
     /// `true` when the error means the block itself breaks a consensus rule (so it, and
     /// every descendant, may be marked invalid). `false` for errors that describe our
-    /// own state (I/O, database, missing data, a tip that moved under us): those must
-    /// never cause a block to be marked invalid or deleted.
+    /// own state (I/O, database, missing data, a tip that moved under us) and for an altered
+    /// copy that shares its hash with a genuine block: those must never cause a block to be
+    /// marked invalid.
     pub fn is_block_invalid(&self) -> bool {
         !matches!(
             self,
@@ -194,6 +199,7 @@ impl StorageError {
                 | StorageError::PrevHashMismatch
                 | StorageError::BlockNotFound(_)
                 | StorageError::BeyondFinality { .. }
+                | StorageError::MutatedBlock(_)
         )
     }
 
@@ -225,6 +231,8 @@ pub struct RepairReport {
     pub restored_work: Vec<[u8; 32]>,
     /// Active-chain blocks that were wrongly listed as invalid or unconnected.
     pub cleared_flags: Vec<[u8; 32]>,
+    /// Number of other hashes remembered as invalid that were forgotten.
+    pub forgotten_invalid: usize,
     /// `true` if the best-tip metadata was recomputed.
     pub best_tip_recomputed: bool,
 }
@@ -234,6 +242,7 @@ impl RepairReport {
         self.restored_blocks.is_empty()
             && self.restored_work.is_empty()
             && self.cleared_flags.is_empty()
+            && self.forgotten_invalid == 0
             && !self.best_tip_recomputed
     }
 }
@@ -660,9 +669,13 @@ impl ChainStorage {
             .into());
         }
 
-        let expected_merkle = compute_merkle_root(&block.transactions);
+        let (expected_merkle, mutated) = merkle_root_and_mutation(&block.transactions);
         if block.header.merkle_root != expected_merkle {
             return Err(StorageError::InvalidMerkleRoot);
+        }
+        // The genuine block has the same hash: refuse this copy, never the hash.
+        if mutated {
+            return Err(StorageError::MutatedBlock(block.hash()));
         }
 
         let coinbase = &block.transactions[0];
@@ -1195,9 +1208,13 @@ impl ChainStorage {
         }
 
         // Cheap structural validation only.
-        let expected_merkle = compute_merkle_root(&block.transactions);
+        let (expected_merkle, mutated) = merkle_root_and_mutation(&block.transactions);
         if block.header.merkle_root != expected_merkle {
             return Err(StorageError::InvalidMerkleRoot);
+        }
+        // The genuine block has the same hash: refuse this copy, never the hash.
+        if mutated {
+            return Err(StorageError::MutatedBlock(block.hash()));
         }
         let coinbase = &block.transactions[0];
         if !coinbase.inputs.is_empty() || coinbase.outputs.is_empty() {
@@ -1835,6 +1852,14 @@ impl ChainStorage {
                         err,
                     });
                 }
+                if matches!(err, StorageError::MutatedBlock(_)) {
+                    // Altered copy stored by an older version: drop it and its children so
+                    // the genuine block can be fetched.
+                    return Err(ReorgError::Unconnectable {
+                        hashes: new_path[i..].to_vec(),
+                        err,
+                    });
+                }
                 return Err(ReorgError::Other(err));
             }
             applied_blocks.push(*hash);
@@ -2014,6 +2039,18 @@ impl ChainStorage {
                     report.restored_work.push(*hash);
                 }
             }
+
+            // Forget the other invalid marks. Versions up to 0.1.8 could mark a genuine
+            // block invalid after receiving an altered copy of it. A block that really is
+            // invalid is fully checked and refused again if a peer resends it.
+            let marked: Vec<[u8; 32]> = invalid
+                .iter()?
+                .map(|e| e.map(|(k, _)| *k.value()))
+                .collect::<Result<_, _>>()?;
+            for hash in &marked {
+                let _ = invalid.remove(hash)?;
+            }
+            report.forgotten_invalid = marked.len();
 
             // Is the best-tip metadata still sound?
             let active_work = read_block_work(&block_work, &tip.hash)?.unwrap_or(0);
@@ -4761,5 +4798,91 @@ mod tests {
         assert_eq!(h.deep_fork_refused.as_ref().map(|r| r.depth), Some(105));
         drop(node);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Altered copies that keep the block hash (repeated transactions, CVE-2012-2459)
+    // ---------------------------------------------------------------------------------
+
+    /// Genesis applied, plus a valid three-transaction block 1 and its altered copy.
+    fn mutated_fixture(storage: &ChainStorage) -> (Block, Block, String, [u8; 32]) {
+        let (pk, sk) = ml_dsa_65::try_keygen().unwrap();
+        let pk = pk.into_bytes();
+        let addr = derive_address(&pk);
+        let (genesis, chain_id) = simple_genesis(storage, &addr);
+        let pay = |value| vec![TxOutput { value, address: addr.clone(), unlock_height: 0 }];
+        let premine = OutPoint { txid: genesis.transactions[0].txid(), vout: 0 };
+        let a = sign_tx(chain_id, vec![(premine, &pk[..], &sk)], pay(50 * COIN_UNIT));
+        let change = OutPoint { txid: a.txid(), vout: 0 };
+        let b = sign_tx(chain_id, vec![(change, &pk[..], &sk)], pay(40 * COIN_UNIT));
+        let coinbase = coinbase_to(&addr, block_subsidy(1), chain_id);
+        let good = reorg_child(&genesis, 1, T0 + 30, vec![coinbase, a, b.clone()]);
+        let mut altered = good.clone();
+        altered.transactions.push(b);
+        assert_eq!(altered.hash(), good.hash());
+        assert_eq!(altered.header.merkle_root, crate::compute_merkle_root(&altered.transactions));
+        (good, altered, addr, chain_id)
+    }
+
+    #[test]
+    fn altered_copy_does_not_block_the_genuine_block() {
+        let tmp = TempDb::new("mutated_first");
+        let storage = ChainStorage::open(&tmp.path).unwrap();
+        let (good, altered, addr, chain_id) = mutated_fixture(&storage);
+
+        for _ in 0..2 {
+            let err = storage.accept_block(&altered).unwrap_err();
+            assert!(matches!(err, StorageError::MutatedBlock(h) if h == good.hash()), "{err}");
+        }
+        let err = storage.apply_block_at(&altered, T0 + 30).unwrap_err();
+        assert!(matches!(err, StorageError::MutatedBlock(_)), "{err}");
+        assert!(!storage.is_known_invalid(&good.hash()).unwrap());
+        assert!(storage.get_block_by_hash_direct(&good.hash()).unwrap().is_none());
+
+        storage.accept_block(&good).unwrap();
+        let child = reorg_child(&good, 2, T0 + 60, vec![coinbase_to(&addr, block_subsidy(2), chain_id)]);
+        storage.accept_block(&child).unwrap();
+        assert_eq!(storage.tip().unwrap().unwrap().hash, child.hash());
+        // Arriving late, the altered copy changes nothing either.
+        assert!(matches!(storage.accept_block(&altered), Ok(BlockAcceptance::AlreadyKnown { .. })));
+        assert_eq!(storage.get_block_by_hash(&good.hash()).unwrap().unwrap(), good);
+        assert_tip_loadable(&storage);
+    }
+
+    /// A node already stuck by an older version recovers on restart.
+    #[test]
+    fn startup_forgets_invalid_marks_so_a_stuck_node_recovers() {
+        let tmp = TempDb::new("mutated_heal");
+        let storage = ChainStorage::open(&tmp.path).unwrap();
+        let (good, _, _, _) = mutated_fixture(&storage);
+        storage.mark_invalid(&[good.hash()]).unwrap();
+        assert!(matches!(storage.accept_block(&good), Err(StorageError::KnownInvalidBlock(_))));
+
+        assert_eq!(storage.repair_chain_state().unwrap().forgotten_invalid, 1);
+        assert!(storage.repair_chain_state().unwrap().is_empty());
+        storage.accept_block(&good).unwrap();
+        assert_eq!(storage.tip().unwrap().unwrap().hash, good.hash());
+        assert_tip_loadable(&storage);
+    }
+
+    /// An altered copy stored as a side block by an older version is dropped by fork
+    /// choice without marking its hash.
+    #[test]
+    fn altered_copy_stored_by_an_older_version_is_dropped() {
+        let tmp = TempDb::new("mutated_stored");
+        let storage = ChainStorage::open(&tmp.path).unwrap();
+        let (good, altered, _, _) = mutated_fixture(&storage);
+        storage.store_unvalidated_block(&good).unwrap();
+        let w = storage.db.begin_write().unwrap();
+        w.open_table(BLOCKS_BY_HASH)
+            .unwrap()
+            .insert(&good.hash(), serde_json::to_vec(&altered).unwrap().as_slice())
+            .unwrap();
+        w.commit().unwrap();
+
+        assert!(matches!(storage.activate_best_chain(), Err(StorageError::MutatedBlock(_))));
+        assert!(!storage.is_known_invalid(&good.hash()).unwrap());
+        storage.accept_block(&good).unwrap();
+        assert_eq!(storage.tip().unwrap().unwrap().hash, good.hash());
     }
 }

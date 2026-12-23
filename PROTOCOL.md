@@ -56,6 +56,7 @@ and refuses an existing data directory whose stored Block 0 differs. `chain_id =
 
 - **Minimum relay fee:** 1 base unit per serialized byte. Nodes do not accept or relay transactions below it (a typical send is ~5.5 KB, so ~0.000055 QTMC). The bundled wallets compute this automatically.
 - Accepted transactions are gossiped to all peers except the sender. Invalid signatures, wrong `chain_id` or malformed transactions add to the sending peer's misbehaviour score; duplicates, missing inputs or a full mempool are dropped without penalty. A bounded recently-seen txid cache prevents relay loops.
+- Repeated transactions: the merkle root repeats the last entry of an odd level, so a block copy with a repeated tail can keep the genuine block's hash. Nodes refuse a block in which two paired merkle entries are equal at any level, without marking that hash as invalid. Such a block was never valid (it spends the same inputs twice).
 - Finality: fork choice never undoes more than `MAX_REORG_DEPTH = 100` blocks of the active chain while the active tip is at most 2 h old (`FINALITY_TIP_MAX_AGE_SECS = 7200`); older tips follow the most-work chain. Refused branches are valid blocks (not banned), are not retried, and the peers that sent them are not penalised. `--allow-deep-reorg` turns the rule off for one run (recovery for a node that was cut off).
 - Mempool limits: 10,000 transactions / 50 MB. Confirmed transactions are removed on block connect; transactions from disconnected blocks are re-added after a reorg if still valid.
 

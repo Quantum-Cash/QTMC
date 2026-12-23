@@ -699,10 +699,11 @@ impl ChainNode {
         if !report.is_empty() {
             eprintln!(
                 "storage: startup repair: restored {} block index entr(ies), {} work entr(ies), \
-                 cleared {} wrong flag(s), best tip recomputed: {}",
+                 cleared {} wrong flag(s), forgot {} invalid mark(s), best tip recomputed: {}",
                 report.restored_blocks.len(),
                 report.restored_work.len(),
                 report.cleared_flags.len(),
+                report.forgotten_invalid,
                 report.best_tip_recomputed
             );
         }
