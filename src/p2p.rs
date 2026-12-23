@@ -128,8 +128,16 @@ impl std::fmt::Display for PeerTarget {
 // Connection caps (peer limits for public 9333 exposure)
 // -----------------------------------------------------------------------------
 
-/// Maximum total inbound peers.
+/// Maximum inbound nodes (miners, seeds and every other program that isn't a wallet app).
 pub const MAX_INBOUND_PEERS: usize = 32;
+/// Maximum inbound wallet apps. They have their own limit, so they can never take a slot
+/// from the nodes ([`MAX_INBOUND_PEERS`]).
+pub const MAX_INBOUND_WALLETS: usize = 100;
+/// Extra inbound connections that may be open while the peer has not yet said what it is.
+const MAX_INBOUND_UNIDENTIFIED: usize = 16;
+/// A peer whose `user_agent` starts with this counts as a wallet app. The name is the peer's
+/// own claim: use it to share out connections, never to trust a peer.
+pub const WALLET_USER_AGENT_PREFIX: &str = "qtmc-wallet/";
 /// Maximum total outbound peers.
 pub const MAX_OUTBOUND_PEERS: usize = 8;
 /// Extra outbound connections to discovered nodes. They have their own limit, so they can
@@ -137,7 +145,14 @@ pub const MAX_OUTBOUND_PEERS: usize = 8;
 pub const MAX_DISCOVERED_PEERS: usize = 4;
 /// Maximum inbound peers from a single remote IP. Several miners can share one home or
 /// office IP, while one IP must not be able to fill [`MAX_INBOUND_PEERS`].
+/// Nodes and wallet apps count together here.
 const MAX_INBOUND_PER_IP: usize = 4;
+
+/// `true` if a socket read only ran into its read timeout, so the connection is still fine.
+/// Windows reports that as `TimedOut`, other systems as `WouldBlock`.
+fn read_timed_out(e: &std::io::Error) -> bool {
+    matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+}
 
 /// The remote IP used for the per-IP cap and bans. The port is dropped (it differs on every
 /// connection) and IPv4-mapped IPv6 addresses count as IPv4.
@@ -299,6 +314,8 @@ pub enum P2pError {
     RateLimited,
     #[error("peer banned for misbehaviour")]
     Banned,
+    #[error("no free inbound slot for another {0}")]
+    InboundFull(&'static str),
     #[error("discovered address is this node or does not want to be listed")]
     NotAPeer,
 }
@@ -381,6 +398,8 @@ struct Peer {
     /// Latest height the peer told us about (handshake, then its announcements).
     best_height: AtomicU64,
     kind: PeerKind,
+    /// The inbound slot this peer holds; unset until its `Version` arrives.
+    inbound_class: OnceLock<InboundClass>,
     /// The peer's discovery offer; unset until its `Version` arrives, or if it made none.
     discovery: OnceLock<DiscoveryInfo>,
     /// When we last sent `GetAddr` to this peer / last answered one from it.
@@ -405,6 +424,7 @@ impl Peer {
             connected_at: Instant::now(),
             best_height: AtomicU64::new(0),
             kind,
+            inbound_class: OnceLock::new(),
             discovery: OnceLock::new(),
             addr_asked: Mutex::new(None),
             addr_answered: Mutex::new(None),
@@ -430,6 +450,33 @@ impl Peer {
     fn send_or_close(&self, msg: &P2pMessage) {
         if P2pServer::send_message(&self.write_stream, msg).is_err() {
             self.close();
+        }
+    }
+}
+
+/// What an inbound peer says it is. Each class has its own connection limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InboundClass {
+    Node,
+    Wallet,
+}
+
+impl InboundClass {
+    fn of(version: &P2pMessage) -> Self {
+        match version {
+            P2pMessage::Version { user_agent, .. }
+                if user_agent.starts_with(WALLET_USER_AGENT_PREFIX) =>
+            {
+                Self::Wallet
+            }
+            _ => Self::Node,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Node => "node",
+            Self::Wallet => "wallet app",
         }
     }
 }
@@ -536,8 +583,15 @@ pub struct P2pServer {
     /// Recently-seen transaction IDs (bounded LRU). Cached txids skip validation
     /// and are not re-relayed, preventing gossip loops.
     seen_txids: Mutex<SeenTxids>,
-    /// Total number of inbound peers currently connected.
+    /// Total number of inbound peers currently connected, identified or not.
     inbound_count: AtomicUsize,
+    /// Inbound peers that identified themselves as a node / as a wallet app.
+    inbound_nodes: AtomicUsize,
+    inbound_wallets: AtomicUsize,
+    /// Name and version sent in our `Version`.
+    user_agent: String,
+    /// Close a connection after this much silence; `None` = never.
+    idle_limit: Option<Duration>,
     /// Total number of outbound peers currently connected.
     outbound_count: AtomicUsize,
     /// Peer discovery; `None` = off.
@@ -587,9 +641,31 @@ impl P2pServer {
             backoff: Mutex::new(HashMap::new()),
             seen_txids: Mutex::new((VecDeque::new(), HashSet::new())),
             inbound_count: AtomicUsize::new(0),
+            inbound_nodes: AtomicUsize::new(0),
+            inbound_wallets: AtomicUsize::new(0),
+            user_agent: format!("qtmc-node/{}", env!("CARGO_PKG_VERSION")),
+            idle_limit: None,
             outbound_count: AtomicUsize::new(0),
             discovery: None,
         })
+    }
+
+    /// Send `user_agent` (`name/version`) to peers instead of the node's own name. Cut at
+    /// [`MAX_USER_AGENT_BYTES`]; peers refuse longer ones.
+    pub fn with_user_agent(mut self, user_agent: &str) -> Self {
+        let mut end = user_agent.len().min(MAX_USER_AGENT_BYTES);
+        while !user_agent.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.user_agent = user_agent[..end].to_string();
+        self
+    }
+
+    /// Close (and then redial) connections that stay silent for `limit`. A computer that
+    /// slept or changed networks can hold a dead connection that never reports an error.
+    pub fn with_idle_limit(mut self, limit: Duration) -> Self {
+        self.idle_limit = Some(limit);
+        self
     }
 
     /// Turn on peer discovery (then run [`Self::discovery_loop`]). `file` keeps the known
@@ -980,6 +1056,14 @@ impl P2pServer {
         })
     }
 
+    /// Connected peers that completed the handshake, and the highest chain height any of them
+    /// reported (`None` without peers). Read-only; used by the desktop wallet's status line.
+    pub fn peer_summary(&self) -> (usize, Option<u64>) {
+        let peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        let best = peers.iter().map(|p| p.best_height.load(Ordering::Relaxed)).max();
+        (peers.len(), best)
+    }
+
     /// Announce a locally mined block to all connected peers (without re-applying it locally).
     /// Peers that don't have the block will request it via `GetBlocks` and receive it via `Block`.
     pub fn announce_mined_block(&self, block_view: &crate::node::BlockView) -> Result<(), P2pError> {
@@ -1059,7 +1143,10 @@ impl P2pServer {
         if self.is_banned(addr) {
             return false;
         }
-        if self.inbound_count.load(Ordering::Relaxed) >= MAX_INBOUND_PEERS {
+        // The limit per class follows once the peer says what it is ([`Self::claim_class_slot`]).
+        if self.inbound_count.load(Ordering::Relaxed)
+            >= MAX_INBOUND_PEERS + MAX_INBOUND_WALLETS + MAX_INBOUND_UNIDENTIFIED
+        {
             return false;
         }
         let per_ip = self
@@ -1094,6 +1181,32 @@ impl P2pServer {
             if *count == 0 {
                 let _ = per_ip.remove(&ip);
             }
+        }
+    }
+
+    /// The counter and the limit for `class`.
+    fn class_slots(&self, class: InboundClass) -> (&AtomicUsize, usize) {
+        match class {
+            InboundClass::Node => (&self.inbound_nodes, MAX_INBOUND_PEERS),
+            InboundClass::Wallet => (&self.inbound_wallets, MAX_INBOUND_WALLETS),
+        }
+    }
+
+    /// Give an inbound peer a slot of its class. Refused without a penalty when the class is
+    /// full. Paired with [`Self::release_class_slot`] on disconnect.
+    fn claim_class_slot(&self, peer: &Peer, class: InboundClass) -> Result<(), P2pError> {
+        let (count, limit) = self.class_slots(class);
+        count
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < limit).then_some(n + 1))
+            .map_err(|_| P2pError::InboundFull(class.name()))?;
+        let _ = peer.inbound_class.set(class);
+        Ok(())
+    }
+
+    /// Give back the slot from [`Self::claim_class_slot`], if the peer got one.
+    fn release_class_slot(&self, peer: &Peer) {
+        if let Some(class) = peer.inbound_class.get() {
+            self.class_slots(*class).0.fetch_sub(1, Ordering::Relaxed);
         }
     }
 
@@ -1191,7 +1304,8 @@ impl P2pServer {
                             false,
                             peer_addr,
                         );
-                        // Release the inbound slot on disconnect.
+                        // Release the inbound slots on disconnect.
+                        server.release_class_slot(&peer_clone);
                         server.release_inbound_slot(&peer_addr);
                         // Remove peer on disconnect.
                         if let Ok(mut list) = server.peers.lock() {
@@ -1235,7 +1349,16 @@ impl P2pServer {
             let mut peers = server.peers.lock().unwrap_or_else(|e| e.into_inner());
             peers.push(Arc::clone(&peer));
         }
-        eprintln!("p2p: handshake complete, peer admitted to gossip");
+        if let Some(class) = peer.inbound_class.get() {
+            eprintln!(
+                "p2p: handshake complete, inbound {} admitted (nodes {}/{MAX_INBOUND_PEERS}, wallet apps {}/{MAX_INBOUND_WALLETS})",
+                class.name(),
+                server.inbound_nodes.load(Ordering::Relaxed),
+                server.inbound_wallets.load(Ordering::Relaxed),
+            );
+        } else {
+            eprintln!("p2p: handshake complete, peer admitted to gossip");
+        }
         let local_tip = server.node.storage().tip()?;
         let local_best_height = local_tip.as_ref().map(|t| t.height).unwrap_or(0);
         if handshake.peer_best_height > local_best_height {
@@ -1258,7 +1381,7 @@ impl P2pServer {
         // the last progress.
         let mut batch_progress: Option<(u64, Instant)> = None;
         loop {
-            let msg = match Self::read_message(&peer.read_stream, &mut buf) {
+            let msg = match Self::read_message(&peer.read_stream, &mut buf, server.idle_limit) {
                 Ok(Some(m)) => m,
                 Ok(None) => return Ok(()), // Peer disconnected cleanly.
                 Err(e) => {
@@ -1679,18 +1802,13 @@ impl P2pServer {
             .tip()?
             .map(|t| t.height)
             .unwrap_or(0);
-        let mut user_agent = format!("qtmc-node/{}", env!("CARGO_PKG_VERSION"));
-        if user_agent.len() > MAX_USER_AGENT_BYTES {
-            user_agent.truncate(MAX_USER_AGENT_BYTES);
-        }
-
         let our_version = P2pMessage::Version {
             protocol_version: P2P_PROTOCOL_VERSION,
             network: network.as_str().to_string(),
             genesis_hash: hex::encode(local_genesis_hash),
             chain_id: hex::encode(our_chain_id),
             best_height: local_best_height,
-            user_agent,
+            user_agent: server.user_agent.clone(),
             discovery: server.discovery.as_ref().map(|d| d.info),
         };
 
@@ -1751,6 +1869,11 @@ impl P2pServer {
                     return Err(e);
                 }
             };
+            let class = InboundClass::of(&peer_version);
+            if let Err(e) = server.claim_class_slot(peer, class) {
+                eprintln!("p2p: refused inbound {peer_addr}: {e}");
+                return Err(e);
+            }
             Self::send_message(&peer.write_stream, &our_version)?;
             peer.remember_offer(&peer_version);
             Self::send_message(&peer.write_stream, &P2pMessage::VerAck)?;
@@ -1892,9 +2015,7 @@ impl P2pServer {
             match guard.read(&mut len_bytes[total_read..]) {
                 Ok(0) => return Ok(None),
                 Ok(n) => total_read += n,
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
-                {
+                Err(ref e) if read_timed_out(e) => {
                     thread::sleep(Duration::from_millis(50));
                     continue;
                 }
@@ -1914,9 +2035,7 @@ impl P2pServer {
             match guard.read(&mut buf[total_read..]) {
                 Ok(0) => return Err(P2pError::PeerDisconnected),
                 Ok(n) => total_read += n,
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
-                {
+                Err(ref e) if read_timed_out(e) => {
                     thread::sleep(Duration::from_millis(50));
                     continue;
                 }
@@ -1956,7 +2075,12 @@ impl P2pServer {
     }
 
     /// Read one length-prefixed JSON message from the peer stream.
-    fn read_message(read_stream: &Mutex<TcpStream>, buf: &mut Vec<u8>) -> Result<Option<P2pMessage>, P2pError> {
+    fn read_message(
+        read_stream: &Mutex<TcpStream>,
+        buf: &mut Vec<u8>,
+        idle_limit: Option<Duration>,
+    ) -> Result<Option<P2pMessage>, P2pError> {
+        let quiet_since = Instant::now();
         let mut guard = read_stream.lock().unwrap_or_else(|e| e.into_inner());
         let mut len_bytes = [0u8; 4];
         let mut total_read = 0usize;
@@ -1964,7 +2088,10 @@ impl P2pServer {
             match guard.read(&mut len_bytes[total_read..]) {
                 Ok(0) => return Ok(None),
                 Ok(n) => total_read += n,
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                Err(ref e) if read_timed_out(e) => {
+                    if idle_limit.is_some_and(|limit| quiet_since.elapsed() >= limit) {
+                        return Ok(None);
+                    }
                     thread::sleep(std::time::Duration::from_millis(50));
                     continue;
                 }
@@ -1981,7 +2108,10 @@ impl P2pServer {
             match guard.read(&mut buf[total_read..]) {
                 Ok(0) => return Err(P2pError::PeerDisconnected),
                 Ok(n) => total_read += n,
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                Err(ref e) if read_timed_out(e) => {
+                    if idle_limit.is_some_and(|limit| quiet_since.elapsed() >= limit) {
+                        return Ok(None);
+                    }
                     thread::sleep(std::time::Duration::from_millis(50));
                     continue;
                 }
@@ -3826,6 +3956,155 @@ mod tests {
         server.ban_ip(a("203.0.113.11:1"));
         assert!(!server.can_accept_inbound(&a("203.0.113.11:2")));
         assert!(server.can_accept_inbound(&a("203.0.113.12:2")));
+    }
+
+    /// Nodes and wallet apps have separate limits: a full wallet limit never refuses a node
+    /// and the other way round, a refusal carries no penalty, and a disconnect frees the slot.
+    #[test]
+    fn wallets_and_nodes_have_separate_inbound_limits() {
+        let pair = Pair::new();
+        let server = Arc::new(
+            P2pServer::start("127.0.0.1:0".parse().unwrap(), Arc::clone(&pair.alice), vec![])
+                .expect("server"),
+        );
+        let addr = server.local_addr().unwrap();
+        let acc = Arc::clone(&server);
+        let h = thread::spawn(move || { let _ = P2pServer::accept_loop(acc); });
+        let genesis_hash = hex::encode(pair.alice.storage().tip().unwrap().unwrap().hash);
+        let cid = hex::encode(pair.alice.storage().chain_id().unwrap().unwrap());
+        // Connect as `agent`; `Some` if the server answers the handshake.
+        let connect = |agent: &str| {
+            let mut conn = TcpStream::connect(addr).expect("connects");
+            send_raw(&mut conn, &make_version_msg(0, "devnet", &genesis_hash, &cid, agent));
+            conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut first = [0u8; 1];
+            match conn.peek(&mut first) {
+                Ok(n) if n > 0 => {
+                    let _ = read_raw(&mut conn);
+                    let _ = read_raw(&mut conn);
+                    send_raw(&mut conn, &P2pMessage::VerAck);
+                    Some(conn)
+                }
+                _ => None,
+            }
+        };
+        let wait_until = |what: &str, ok: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !ok() {
+                assert!(Instant::now() < deadline, "timed out: {what}");
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        // One free wallet slot (the others are taken without 99 real connections).
+        server.inbound_wallets.store(MAX_INBOUND_WALLETS - 1, Ordering::Relaxed);
+        let wallet = connect("qtmc-wallet/0.1.0").expect("the last wallet slot");
+        assert!(connect("qtmc-wallet/0.1.0").is_none(), "wallet limit reached");
+        let node = connect("qtmc-node/0.1.9").expect("a full wallet limit does not refuse a node");
+        assert_eq!(server.inbound_nodes.load(Ordering::Relaxed), 1);
+
+        // Disconnect frees the wallet slot; now the node limit is the full one.
+        drop(wallet);
+        wait_until("wallet slot freed", &|| {
+            server.inbound_wallets.load(Ordering::Relaxed) == MAX_INBOUND_WALLETS - 1
+        });
+        server.inbound_nodes.store(MAX_INBOUND_PEERS, Ordering::Relaxed);
+        assert!(connect("qtmc-node/0.1.9").is_none(), "node limit reached");
+        assert!(connect("something-else/1").is_none(), "unknown programs count as nodes");
+        let wallet = connect("qtmc-wallet/9").expect("a full node limit does not refuse a wallet");
+        assert!(!server.is_banned(&addr), "a refusal carries no penalty");
+
+        drop(wallet);
+        drop(node);
+        wait_until("all connections closed", &|| server.inbound_count.load(Ordering::Relaxed) == 0);
+        assert_eq!(server.inbound_wallets.load(Ordering::Relaxed), MAX_INBOUND_WALLETS - 1);
+        assert_eq!(server.inbound_nodes.load(Ordering::Relaxed), MAX_INBOUND_PEERS - 1);
+        server.stop();
+        let _ = h.join();
+    }
+
+    /// The accept-time limit leaves room for both classes plus some connections that have not
+    /// identified themselves yet (boundary).
+    #[test]
+    fn accept_limit_covers_nodes_wallets_and_unidentified() {
+        let pair = Pair::new();
+        let server = P2pServer::start("127.0.0.1:0".parse().unwrap(), Arc::clone(&pair.alice), vec![])
+            .expect("server");
+        let addr = "203.0.113.10:1".parse().unwrap();
+        let limit = MAX_INBOUND_PEERS + MAX_INBOUND_WALLETS + MAX_INBOUND_UNIDENTIFIED;
+        server.inbound_count.store(limit - 1, Ordering::Relaxed);
+        assert!(server.can_accept_inbound(&addr));
+        server.inbound_count.store(limit, Ordering::Relaxed);
+        assert!(!server.can_accept_inbound(&addr));
+    }
+
+    #[test]
+    fn user_agent_is_replaced_and_cut_at_the_limit() {
+        let pair = Pair::new();
+        let start = || {
+            P2pServer::start("127.0.0.1:0".parse().unwrap(), Arc::clone(&pair.alice), vec![]).unwrap()
+        };
+        assert!(start().user_agent.starts_with("qtmc-node/"));
+        assert_eq!(start().with_user_agent("qtmc-wallet/0.1.0").user_agent, "qtmc-wallet/0.1.0");
+        let long = "\u{e9}".repeat(MAX_USER_AGENT_BYTES); // 2 bytes each
+        assert!(start().with_user_agent(&long).user_agent.len() <= MAX_USER_AGENT_BYTES);
+    }
+
+    /// A quiet connection stays open on both ends: silence longer than the socket's read
+    /// timeout (2 s) is not an error. Only the dialing end showed the bug on Windows, because
+    /// an accepted socket there copies the listener's non-blocking mode.
+    #[test]
+    fn quiet_connection_stays_open() {
+        let pair = Pair::new();
+        let local = || "127.0.0.1:0".parse().unwrap();
+        let alice = Arc::new(P2pServer::start(local(), Arc::clone(&pair.alice), vec![]).unwrap());
+        let target = PeerTarget::Addr(alice.local_addr().unwrap());
+        let bob = Arc::new(P2pServer::start(local(), Arc::clone(&pair.bob), vec![target]).unwrap());
+        let acc = Arc::clone(&alice);
+        let h = thread::spawn(move || { let _ = P2pServer::accept_loop(acc); });
+        Arc::clone(&bob).connect_configured_peers().unwrap();
+        let connected = || (alice.peer_summary().0, bob.peer_summary().0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while connected() != (1, 1) {
+            assert!(Instant::now() < deadline, "handshake");
+            thread::sleep(Duration::from_millis(20));
+        }
+        thread::sleep(Duration::from_millis(2_700));
+        assert_eq!(connected(), (1, 1), "still connected after a quiet spell");
+        alice.stop();
+        bob.stop();
+        let _ = h.join();
+    }
+
+    /// With an idle limit a silent connection is closed without a penalty; talking keeps it open.
+    #[test]
+    fn idle_limit_closes_only_silent_connections() {
+        let pair = Pair::new();
+        let server = Arc::new(
+            P2pServer::start("127.0.0.1:0".parse().unwrap(), Arc::clone(&pair.alice), vec![])
+                .expect("server")
+                .with_idle_limit(Duration::from_secs(3)),
+        );
+        let addr = server.local_addr().unwrap();
+        let acc = Arc::clone(&server);
+        let h = thread::spawn(move || { let _ = P2pServer::accept_loop(acc); });
+        let genesis_hash = hex::encode(pair.alice.storage().tip().unwrap().unwrap().hash);
+        let cid = hex::encode(pair.alice.storage().chain_id().unwrap().unwrap());
+        let mut conn = TcpStream::connect(addr).expect("connects");
+        complete_inbound_handshake(&mut conn, &cid, &genesis_hash);
+        for _ in 0..5 {
+            thread::sleep(Duration::from_secs(1));
+            send_raw(&mut conn, &P2pMessage::VerAck); // ignored after the handshake
+        }
+        assert_eq!(server.peer_summary().0, 1, "talking keeps it open past the limit");
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while server.peer_summary().0 != 0 {
+            assert!(Instant::now() < deadline, "a silent connection is closed");
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!server.is_banned(&addr));
+        server.stop();
+        let _ = h.join();
     }
 
     /// Two invalid transactions reach the ban threshold: the peer is disconnected and its
