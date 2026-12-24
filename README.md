@@ -79,6 +79,14 @@ Use one or more as `--peer`. More seeds will be added here as the network grows.
 
 ### Upgrading
 
+**v0.1.12 (recommended).** The chain takes much less disk space: each block is saved once in a compact
+format instead of twice as text. In our test, empty blocks need about 3.5 times less space and blocks
+with payments about 7 times less. An existing database is converted automatically at the first start,
+which takes a few seconds to a minute; the RPC and P2P ports open afterwards. It is safe to interrupt.
+**This is one-way: older versions cannot open a converted database.** To be able to go back, stop the
+node and copy its data directory before you upgrade (or sync again from the network). No consensus
+rule, block, transaction or P2P message format changed, so this version works with older nodes.
+
 **v0.1.11 (optional).** Adds the Mac version of the desktop wallet. Also fixes nodes that run directly
 on macOS or BSD, without Docker: read timeouts on incoming connections had no effect. Nodes on Linux,
 Windows and in Docker need no update. No consensus rule, block, transaction or P2P message format

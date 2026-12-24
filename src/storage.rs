@@ -13,6 +13,9 @@ use thiserror::Error;
 
 use fips204::ml_dsa_65;
 
+use crate::codec::{
+    decode_block, decode_output, decode_undo, encode_block, encode_output, encode_undo,
+};
 use crate::pow::{
     median_time_past, meets_target, next_target, Target, MAX_FUTURE_BLOCK_TIME_SECS, MTP_WINDOW,
     POW_LIMIT,
@@ -24,14 +27,18 @@ use crate::{
     MAX_REORG_DEPTH,
 };
 
-const BLOCKS_BY_HEIGHT: TableDefinition<u64, &[u8]> = TableDefinition::new("blocks_by_height");
-const BLOCKS_BY_HASH: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("blocks_by_hash");
+/// Active chain: height -> block hash. The block itself is only in `BLOCKS_BY_HASH`.
+const BLOCKS_BY_HEIGHT: TableDefinition<u64, &[u8; 32]> =
+    TableDefinition::new("blocks_by_height_v2");
+/// Every stored block, active or side chain, in the compact encoding of `codec`.
+const BLOCKS_BY_HASH: TableDefinition<&[u8; 32], &[u8]> =
+    TableDefinition::new("blocks_by_hash_v2");
 const BLOCK_HASH_TO_HEIGHT: TableDefinition<&[u8; 32], u64> =
     TableDefinition::new("block_hash_to_height");
-const UTXOS: TableDefinition<&[u8; 36], &[u8]> = TableDefinition::new("utxos");
+const UTXOS: TableDefinition<&[u8; 36], &[u8]> = TableDefinition::new("utxos_v2");
 const ADDRESS_UTXOS: MultimapTableDefinition<&str, &[u8; 36]> =
     MultimapTableDefinition::new("address_utxos");
-const BLOCK_UNDO: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("block_undo");
+const BLOCK_UNDO: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("block_undo_v2");
 const BLOCK_WORK: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("block_work");
 const CHAIN_META: TableDefinition<&str, &[u8]> = TableDefinition::new("chain_meta");
 
@@ -61,6 +68,23 @@ const META_DEEP_FORK_REFUSED: &str = "deep_fork_refused";
 /// How many blocks below the active tip [`ChainStorage::repair_chain_state`] checks at
 /// startup for missing hash-index / work entries (far deeper than any realistic reorg).
 pub const STARTUP_INDEX_CHECK_DEPTH: u64 = 2_000;
+
+/// Tables of versions up to 0.1.11: JSON records, and a full copy of each active block under
+/// its height. Only `upgrade_storage_format` reads them; it then deletes them.
+mod old_format {
+    use redb::TableDefinition;
+    pub const BLOCKS_BY_HEIGHT: TableDefinition<u64, &[u8]> =
+        TableDefinition::new("blocks_by_height");
+    pub const BLOCKS_BY_HASH: TableDefinition<&[u8; 32], &[u8]> =
+        TableDefinition::new("blocks_by_hash");
+    pub const UTXOS: TableDefinition<&[u8; 36], &[u8]> = TableDefinition::new("utxos");
+    pub const BLOCK_UNDO: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("block_undo");
+}
+
+/// On-disk format version (`u64`). Missing = version 1, the JSON format used up to 0.1.11.
+const META_STORAGE_FORMAT: &str = "storage_format";
+/// Version 2: each block stored once, compact blocks, undo records and unspent outputs.
+const STORAGE_FORMAT: u64 = 2;
 
 const META_TIP_HEIGHT: &str = "tip_height";
 const META_TIP_HASH: &str = "tip_hash";
@@ -133,6 +157,13 @@ pub enum StorageError {
     Redb(Box<redb::Error>),
     #[error("serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
+    #[error("corrupted {0} record")]
+    CorruptedRecord(&'static str),
+    #[error(
+        "this chain database uses storage format {found}, but this version only knows formats \
+         up to {supported}: use a newer version, or a fresh data volume"
+    )]
+    UnsupportedStorageFormat { found: u64, supported: u64 },
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("consensus validation failed: {0}")]
@@ -195,6 +226,8 @@ impl StorageError {
                 | StorageError::Serialization(_)
                 | StorageError::Io(_)
                 | StorageError::CorruptedMetadata(_)
+                | StorageError::CorruptedRecord(_)
+                | StorageError::UnsupportedStorageFormat { .. }
                 | StorageError::UnexpectedBlockHeight { .. }
                 | StorageError::PrevHashMismatch
                 | StorageError::BlockNotFound(_)
@@ -225,7 +258,7 @@ pub enum BlockAcceptance {
 /// What [`ChainStorage::repair_chain_state`] fixed at startup.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RepairReport {
-    /// Active-chain blocks whose `blocks_by_hash` entry was missing and was restored.
+    /// Active-chain blocks whose hash->height entry was missing and was restored.
     pub restored_blocks: Vec<[u8; 32]>,
     /// Active-chain blocks whose cumulative-work entry was missing and was recomputed.
     pub restored_work: Vec<[u8; 32]>,
@@ -291,7 +324,7 @@ impl ChainStorage {
             }
         }
 
-        let db = Database::create(path)?;
+        let mut db = Database::create(path)?;
         let write_txn = db.begin_write()?;
         {
             let _ = write_txn.open_table(BLOCKS_BY_HEIGHT)?;
@@ -307,6 +340,7 @@ impl ChainStorage {
             let _ = write_txn.open_table(FINALITY_REJECTED)?;
         }
         write_txn.commit()?;
+        upgrade_storage_format(&mut db)?;
 
         Ok(Self {
             db,
@@ -515,14 +549,11 @@ impl ChainStorage {
     /// Fetch a persisted block by height.
     pub fn get_block_by_height(&self, height: u64) -> Result<Option<Block>, StorageError> {
         let read_txn = self.db.begin_read()?;
-        let blocks = read_txn.open_table(BLOCKS_BY_HEIGHT)?;
-        match blocks.get(height)? {
-            Some(bytes) => Ok(Some(serde_json::from_slice(bytes.value())?)),
-            None => Ok(None),
-        }
+        let by_height = read_txn.open_table(BLOCKS_BY_HEIGHT)?;
+        let by_hash = read_txn.open_table(BLOCKS_BY_HASH)?;
+        read_active_block(&by_height, &by_hash, height)
     }
 
-    /// Fetch a persisted block by its 32-byte header hash.
     /// Height of `hash` on the ACTIVE chain (hash->height index only, no block read).
     /// `None` for unknown or side-chain blocks.
     pub fn active_height_of(&self, hash: &[u8; 32]) -> Result<Option<u64>, StorageError> {
@@ -531,18 +562,16 @@ impl ChainStorage {
         Ok(hash_idx.get(hash)?.map(|g| g.value()))
     }
 
+    /// Fetch an active-chain block by its 32-byte header hash.
     pub fn get_block_by_hash(&self, hash: &[u8; 32]) -> Result<Option<Block>, StorageError> {
         let read_txn = self.db.begin_read()?;
         let hash_idx = read_txn.open_table(BLOCK_HASH_TO_HEIGHT)?;
         let Some(height_guard) = hash_idx.get(hash)? else {
             return Ok(None);
         };
-        let height = height_guard.value();
-        let blocks = read_txn.open_table(BLOCKS_BY_HEIGHT)?;
-        match blocks.get(height)? {
-            Some(bytes) => Ok(Some(serde_json::from_slice(bytes.value())?)),
-            None => Ok(None),
-        }
+        let by_height = read_txn.open_table(BLOCKS_BY_HEIGHT)?;
+        let by_hash = read_txn.open_table(BLOCKS_BY_HASH)?;
+        read_active_block(&by_height, &by_hash, height_guard.value())
     }
 
     /// Fetch a single unspent output by `OutPoint`.
@@ -551,7 +580,7 @@ impl ChainStorage {
         let utxos = read_txn.open_table(UTXOS)?;
         let key = outpoint.to_bytes();
         match utxos.get(&key)? {
-            Some(bytes) => Ok(Some(serde_json::from_slice(bytes.value())?)),
+            Some(bytes) => Ok(Some(decode_output(bytes.value())?)),
             None => Ok(None),
         }
     }
@@ -569,7 +598,7 @@ impl ChainStorage {
         for key_guard in addr_utxos.get(address)? {
             let key_bytes = *key_guard?.value();
             if let Some(utxo_bytes) = utxos.get(&key_bytes)? {
-                let output: TxOutput = serde_json::from_slice(utxo_bytes.value())?;
+                let output = decode_output(utxo_bytes.value())?;
                 results.push((OutPoint::from_bytes(&key_bytes), output));
             }
         }
@@ -599,7 +628,7 @@ impl ChainStorage {
         for key_guard in addr_utxos.get(address)? {
             let key_bytes = *key_guard?.value();
             if let Some(utxo_bytes) = utxos.get(&key_bytes)? {
-                let output: TxOutput = serde_json::from_slice(utxo_bytes.value())?;
+                let output = decode_output(utxo_bytes.value())?;
                 if height >= output.unlock_height {
                     spendable = spendable
                         .checked_add(output.value)
@@ -747,7 +776,7 @@ impl ChainStorage {
                     }
 
                     // Cheap header rules first: timestamp bounds, difficulty, then PoW.
-                    let (parent, mtp) = parent_and_mtp(&blocks, tip.height)?;
+                    let (parent, mtp) = parent_and_mtp(&blocks, &blocks_by_hash, tip.height)?;
                     if block.header.timestamp <= mtp {
                         return Err(StorageError::TimestampNotAfterMedian {
                             timestamp: block.header.timestamp,
@@ -890,7 +919,7 @@ impl ChainStorage {
 
                     let outpoint_key = input.prev_out.to_bytes();
                     let utxo: TxOutput = match utxos.get(&outpoint_key)? {
-                        Some(bytes) => serde_json::from_slice(bytes.value())?,
+                        Some(bytes) => decode_output(bytes.value())?,
                         None => return Err(StorageError::MissingUtxo(input.prev_out.clone())),
                     };
 
@@ -943,7 +972,7 @@ impl ChainStorage {
                 for (idx, out) in tx.outputs.iter().enumerate() {
                     let vout = u32::try_from(idx).map_err(|_| ConsensusError::Overflow)?;
                     let outpoint_key = OutPoint { txid, vout }.to_bytes();
-                    let encoded = serde_json::to_vec(out)?;
+                    let encoded = encode_output(out);
                     utxos.insert(&outpoint_key, encoded.as_slice())?;
                     addr_utxos.insert(out.address.as_str(), &outpoint_key)?;
                     added_outpoints.push(OutPoint { txid, vout });
@@ -997,7 +1026,7 @@ impl ChainStorage {
                         .ok_or(ConsensusError::Overflow)?;
                     stored.unlock_height = stored.unlock_height.max(mature_at);
                 }
-                let encoded = serde_json::to_vec(&stored)?;
+                let encoded = encode_output(&stored);
                 utxos.insert(&outpoint_key, encoded.as_slice())?;
                 addr_utxos.insert(out.address.as_str(), &outpoint_key)?;
                 added_outpoints.push(OutPoint { txid: coinbase_txid, vout });
@@ -1006,9 +1035,8 @@ impl ChainStorage {
             // 4. Persist block and chain metadata, plus undo data and cumulative work
             // for reorg/rollback support.
             let block_hash = block.hash();
-            let block_bytes = serde_json::to_vec(block)?;
-            blocks.insert(block.header.height, block_bytes.as_slice())?;
-            blocks_by_hash.insert(&block_hash, block_bytes.as_slice())?;
+            blocks.insert(block.header.height, &block_hash)?;
+            blocks_by_hash.insert(&block_hash, encode_block(block).as_slice())?;
             hash_idx.insert(&block_hash, block.header.height)?;
 
             // Record undo data so this block can be rolled back during a reorg.
@@ -1022,8 +1050,7 @@ impl ChainStorage {
                 prev_tip,
                 prev_total_minted: total_minted,
             };
-            let undo_bytes = serde_json::to_vec(&undo)?;
-            block_undo.insert(&block_hash, undo_bytes.as_slice())?;
+            block_undo.insert(&block_hash, encode_undo(&undo).as_slice())?;
 
             // Cumulative work: parent work + this block's work (genesis has no parent).
             let parent_work: u128 = if block.header.height == 0 {
@@ -1095,7 +1122,8 @@ impl ChainStorage {
             return Ok(None);
         };
         let blocks = read_txn.open_table(BLOCKS_BY_HEIGHT)?;
-        let (parent, mtp) = parent_and_mtp(&blocks, tip.height)?;
+        let blocks_by_hash = read_txn.open_table(BLOCKS_BY_HASH)?;
+        let (parent, mtp) = parent_and_mtp(&blocks, &blocks_by_hash, tip.height)?;
         Ok(Some(NextBlockRequirements {
             height: tip.height.checked_add(1).ok_or(ConsensusError::Overflow)?,
             prev_hash: tip.hash,
@@ -1113,7 +1141,7 @@ impl ChainStorage {
         let read_txn = self.db.begin_read()?;
         let blocks = read_txn.open_table(BLOCKS_BY_HASH)?;
         match blocks.get(hash)? {
-            Some(bytes) => Ok(Some(serde_json::from_slice(bytes.value())?)),
+            Some(bytes) => Ok(Some(decode_block(bytes.value())?)),
             None => Ok(None),
         }
     }
@@ -1123,7 +1151,7 @@ impl ChainStorage {
         let read_txn = self.db.begin_read()?;
         let undo = read_txn.open_table(BLOCK_UNDO)?;
         match undo.get(hash)? {
-            Some(bytes) => Ok(Some(serde_json::from_slice(bytes.value())?)),
+            Some(bytes) => Ok(Some(decode_undo(bytes.value())?)),
             None => Ok(None),
         }
     }
@@ -1306,8 +1334,7 @@ impl ChainStorage {
             let mut meta = write_txn.open_table(CHAIN_META)?;
             let mut unconnected = write_txn.open_table(UNCONNECTED_BLOCKS)?;
 
-            let block_bytes = serde_json::to_vec(block)?;
-            blocks_by_hash.insert(&block_hash, block_bytes.as_slice())?;
+            blocks_by_hash.insert(&block_hash, encode_block(block).as_slice())?;
 
             // Cumulative work.
             let parent_work: u128 = if block.header.height == 0 {
@@ -1374,7 +1401,7 @@ impl ChainStorage {
             let block = blocks_by_hash
                 .get(&cur_hash)?
                 .ok_or(StorageError::CorruptedMetadata("blocks_by_hash"))?;
-            let block: Block = serde_json::from_slice(block.value())?;
+            let block = decode_block(block.value())?;
             timestamps.push(block.header.timestamp);
             if timestamps.len() >= MTP_WINDOW || block.header.height == 0 {
                 break;
@@ -1409,7 +1436,7 @@ impl ChainStorage {
                     let Some(block) = blocks_by_hash.get(&hash)? else {
                         break;
                     };
-                    let block: Block = serde_json::from_slice(block.value())?;
+                    let block = decode_block(block.value())?;
                     if block.header.height == 0 {
                         break;
                     }
@@ -1494,7 +1521,7 @@ impl ChainStorage {
             let undo_guard = block_undo
                 .get(block_hash)?
                 .ok_or_else(|| StorageError::BlockNotFound(*block_hash))?;
-            serde_json::from_slice(undo_guard.value())?
+            decode_undo(undo_guard.value())?
         };
 
         // Remove height-index entries for the rolled-back block so
@@ -1507,7 +1534,7 @@ impl ChainStorage {
         // Restore spent UTXOs (put them back into utxos + address_utxos).
         for (outpoint, output) in &undo.spent_utxos {
             let key = outpoint.to_bytes();
-            let encoded = serde_json::to_vec(output)?;
+            let encoded = encode_output(output);
             utxos.insert(&key, encoded.as_slice())?;
             addr_utxos.insert(output.address.as_str(), &key)?;
         }
@@ -1518,7 +1545,7 @@ impl ChainStorage {
         for outpoint in &undo.added_outpoints {
             let key = outpoint.to_bytes();
             let output: Option<TxOutput> = match utxos.get(&key)? {
-                Some(guard) => Some(serde_json::from_slice(guard.value())?),
+                Some(guard) => Some(decode_output(guard.value())?),
                 None => None,
             };
             utxos.remove(&key)?;
@@ -1567,8 +1594,7 @@ impl ChainStorage {
                 }
                 let height = match blocks_by_hash.get(hash)? {
                     Some(guard) => {
-                        let block: Block = serde_json::from_slice(guard.value())?;
-                        block.header.height
+                        decode_block(guard.value())?.header.height
                     }
                     None => 0,
                 };
@@ -1750,7 +1776,7 @@ impl ChainStorage {
                     });
                 }
                 let block: Block = match blocks_by_hash.get(&hash).map_err(StorageError::from)? {
-                    Some(guard) => serde_json::from_slice(guard.value()).map_err(StorageError::from)?,
+                    Some(guard) => decode_block(guard.value())?,
                     None => {
                         if new_path.is_empty() {
                             return Err(ReorgError::Other(StorageError::BlockNotFound(hash)));
@@ -1837,7 +1863,7 @@ impl ChainStorage {
                     .get(hash)
                     .map_err(StorageError::from)?
                     .ok_or(StorageError::BlockNotFound(*hash))?;
-                serde_json::from_slice(guard.value()).map_err(StorageError::from)?
+                decode_block(guard.value())?
             };
             // Use the block's own timestamp as the validator clock so replaying valid
             // blocks onto a branch cannot be falsely rejected as "too far in the future"
@@ -1969,10 +1995,12 @@ impl ChainStorage {
     ///
     /// Walks the top [`STARTUP_INDEX_CHECK_DEPTH`] blocks of the active chain (from the
     /// height index, which is authoritative for the active chain) and restores any
-    /// missing `blocks_by_hash`, hash->height or cumulative-work entry, clears wrong
-    /// invalid/unconnected flags on active blocks, and recomputes the best tip if it is
-    /// missing, unloadable, invalid or has less work than the active tip. This repairs a
-    /// store left by the pre-fix race (active tip deleted from `blocks_by_hash`).
+    /// missing hash->height or cumulative-work entry, clears wrong invalid/unconnected
+    /// flags on active blocks, and recomputes the best tip if it is missing, unloadable,
+    /// invalid or has less work than the active tip. A block whose data is missing or
+    /// damaged is an error: it is stored once, so only a resync can bring it back. (A store
+    /// left by the pre-fix race, with the active tip deleted from `blocks_by_hash`, gets
+    /// that block back from its second JSON copy in `upgrade_storage_format`.)
     pub fn repair_chain_state(&self) -> Result<RepairReport, StorageError> {
         let _guard = self.lock_chain();
         let mut report = RepairReport::default();
@@ -1995,10 +2023,8 @@ impl ChainStorage {
             // Collect the active chain (lowest first) from the height index.
             let mut chain: Vec<(u64, [u8; 32], Block)> = Vec::new();
             for h in lowest..=tip.height {
-                let guard = blocks
-                    .get(h)?
+                let block = read_active_block(&blocks, &blocks_by_hash, h)?
                     .ok_or(StorageError::CorruptedMetadata("blocks_by_height"))?;
-                let block: Block = serde_json::from_slice(guard.value())?;
                 chain.push((h, block.hash(), block));
             }
             if chain.last().map(|c| c.1) != Some(tip.hash) {
@@ -2006,11 +2032,6 @@ impl ChainStorage {
             }
 
             for (h, hash, block) in &chain {
-                if blocks_by_hash.get(hash)?.is_none() {
-                    let bytes = serde_json::to_vec(block)?;
-                    blocks_by_hash.insert(hash, bytes.as_slice())?;
-                    report.restored_blocks.push(*hash);
-                }
                 if hash_idx.get(hash)?.is_none() {
                     hash_idx.insert(hash, *h)?;
                     report.restored_blocks.push(*hash);
@@ -2121,19 +2142,119 @@ pub fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+/// Load the active-chain block at `height`: height -> hash -> block. `None` above the tip;
+/// an error if the height is indexed but its block is missing.
+fn read_active_block(
+    by_height: &impl ReadableTable<u64, &'static [u8; 32]>,
+    by_hash: &impl ReadableTable<&'static [u8; 32], &'static [u8]>,
+    height: u64,
+) -> Result<Option<Block>, StorageError> {
+    let Some(guard) = by_height.get(height)? else {
+        return Ok(None);
+    };
+    let bytes = by_hash
+        .get(guard.value())?
+        .ok_or(StorageError::CorruptedMetadata("blocks_by_hash"))?;
+    Ok(Some(decode_block(bytes.value())?))
+}
+
+/// Bring a store written by an older version to [`STORAGE_FORMAT`].
+///
+/// Copies the old tables into the new ones, deletes the old ones and sets the version marker
+/// in ONE transaction: if the node is stopped (or the disk fills up) half-way, the store is
+/// still exactly the old one, and the next start tries again.
+fn upgrade_storage_format(db: &mut Database) -> Result<(), StorageError> {
+    let write_txn = db.begin_write()?;
+    let converted = {
+        let mut meta = write_txn.open_table(CHAIN_META)?;
+        let found = read_u64_meta(&meta, META_STORAGE_FORMAT)?.unwrap_or(1);
+        if found == STORAGE_FORMAT {
+            return Ok(());
+        }
+        if found > STORAGE_FORMAT {
+            return Err(StorageError::UnsupportedStorageFormat {
+                found,
+                supported: STORAGE_FORMAT,
+            });
+        }
+        let has_blocks = read_tip_from_meta(&meta)?.is_some();
+        if has_blocks {
+            eprintln!(
+                "storage: converting the chain database to the compact format (one time only). \
+                 It is safe to interrupt: the next start tries again."
+            );
+            copy_old_tables(&write_txn)?;
+        }
+        meta.insert(META_STORAGE_FORMAT, STORAGE_FORMAT.to_le_bytes().as_slice())?;
+        has_blocks
+    };
+    write_txn.commit()?;
+
+    if converted {
+        // Return the freed space to the disk. Not essential: free space inside the file is
+        // reused for new blocks anyway.
+        if let Err(e) = db.compact() {
+            eprintln!("storage: could not shrink the database file ({e}); continuing");
+        }
+        eprintln!("storage: conversion finished");
+    }
+    Ok(())
+}
+
+fn copy_old_tables(write_txn: &WriteTransaction) -> Result<(), StorageError> {
+    {
+        let old_by_height = write_txn.open_table(old_format::BLOCKS_BY_HEIGHT)?;
+        let old_by_hash = write_txn.open_table(old_format::BLOCKS_BY_HASH)?;
+        let mut by_height = write_txn.open_table(BLOCKS_BY_HEIGHT)?;
+        let mut by_hash = write_txn.open_table(BLOCKS_BY_HASH)?;
+        for entry in old_by_hash.iter()? {
+            let (hash, json) = entry?;
+            let block: Block = serde_json::from_slice(json.value())?;
+            by_hash.insert(hash.value(), encode_block(&block).as_slice())?;
+        }
+        // Second, so that the copy under the height wins: it is the validated one, and the
+        // only one left in a store damaged by the pre-0.1.3 block-race bug.
+        for entry in old_by_height.iter()? {
+            let (height, json) = entry?;
+            let block: Block = serde_json::from_slice(json.value())?;
+            let hash = block.hash();
+            by_hash.insert(&hash, encode_block(&block).as_slice())?;
+            by_height.insert(height.value(), &hash)?;
+        }
+        let old_undo = write_txn.open_table(old_format::BLOCK_UNDO)?;
+        let mut undo = write_txn.open_table(BLOCK_UNDO)?;
+        for entry in old_undo.iter()? {
+            let (hash, json) = entry?;
+            let record: UndoData = serde_json::from_slice(json.value())?;
+            undo.insert(hash.value(), encode_undo(&record).as_slice())?;
+        }
+        let old_utxos = write_txn.open_table(old_format::UTXOS)?;
+        let mut utxos = write_txn.open_table(UTXOS)?;
+        for entry in old_utxos.iter()? {
+            let (outpoint, json) = entry?;
+            let output: TxOutput = serde_json::from_slice(json.value())?;
+            utxos.insert(outpoint.value(), encode_output(&output).as_slice())?;
+        }
+    }
+    write_txn.delete_table(old_format::BLOCKS_BY_HEIGHT)?;
+    write_txn.delete_table(old_format::BLOCKS_BY_HASH)?;
+    write_txn.delete_table(old_format::BLOCK_UNDO)?;
+    write_txn.delete_table(old_format::UTXOS)?;
+    Ok(())
+}
+
 /// Loads the tip header and the median-time-past of up to `MTP_WINDOW` blocks ending at the tip.
-fn parent_and_mtp<T: ReadableTable<u64, &'static [u8]>>(
-    blocks: &T,
+fn parent_and_mtp(
+    by_height: &impl ReadableTable<u64, &'static [u8; 32]>,
+    by_hash: &impl ReadableTable<&'static [u8; 32], &'static [u8]>,
     tip_height: u64,
 ) -> Result<(BlockHeader, u64), StorageError> {
     let mut timestamps = Vec::with_capacity(MTP_WINDOW);
     let mut parent: Option<BlockHeader> = None;
     let mut h = tip_height;
     loop {
-        let guard = blocks
-            .get(h)?
+        let block = read_active_block(by_height, by_hash, h)?
             .ok_or(StorageError::CorruptedMetadata("blocks_by_height"))?;
-        let block: Block = serde_json::from_slice(guard.value())?;
         timestamps.push(block.header.timestamp);
         if parent.is_none() {
             parent = Some(block.header);
@@ -4442,14 +4563,16 @@ mod tests {
         let c = reorg_child(&b, 4, T0 + 120, vec![coinbase_to(&addr, block_subsidy(4), chain_id)]);
         storage.store_unvalidated_block(&c).unwrap();
 
-        // Simulate the old demote_best_tip_candidate(A) side effects.
+        // Simulate the old demote_best_tip_candidate(A) side effects, in the store format
+        // of the versions that had the bug.
+        rewrite_in_old_format(&storage);
         let a_hash = a.hash();
         let c_hash = c.hash();
         let c_work = storage.get_block_work(&c_hash).unwrap().unwrap();
         {
             let w = storage.db.begin_write().unwrap();
             {
-                let mut by_hash = w.open_table(BLOCKS_BY_HASH).unwrap();
+                let mut by_hash = w.open_table(old_format::BLOCKS_BY_HASH).unwrap();
                 let mut work = w.open_table(BLOCK_WORK).unwrap();
                 let mut meta = w.open_table(CHAIN_META).unwrap();
                 by_hash.remove(&a_hash).unwrap();
@@ -4459,11 +4582,14 @@ mod tests {
             }
             w.commit().unwrap();
         }
-        assert!(storage.get_block_by_hash_direct(&a_hash).unwrap().is_none(), "damage in place");
         assert_eq!(storage.tip().unwrap().unwrap().hash, a_hash);
 
+        // Opening converts the store, which brings A back from its second copy.
+        drop(storage);
+        let storage = ChainStorage::open(&tmp.path).unwrap();
+        assert_eq!(storage.get_block_by_hash_direct(&a_hash).unwrap().unwrap(), a);
+
         let report = storage.repair_chain_state().unwrap();
-        assert!(report.restored_blocks.contains(&a_hash));
         assert!(report.restored_work.contains(&a_hash));
         assert!(storage.get_block_by_hash_direct(&a_hash).unwrap().is_some());
 
@@ -4498,9 +4624,10 @@ mod tests {
             let c = reorg_child(&b, 4, T0 + 120, vec![coinbase_to(&addr, block_subsidy(4), chain_id)]);
             storage.store_unvalidated_block(&c).unwrap();
             c_hash = c.hash();
+            rewrite_in_old_format(&storage);
             let w = storage.db.begin_write().unwrap();
             {
-                let mut by_hash = w.open_table(BLOCKS_BY_HASH).unwrap();
+                let mut by_hash = w.open_table(old_format::BLOCKS_BY_HASH).unwrap();
                 by_hash.remove(&a.hash()).unwrap();
             }
             w.commit().unwrap();
@@ -4876,7 +5003,7 @@ mod tests {
         let w = storage.db.begin_write().unwrap();
         w.open_table(BLOCKS_BY_HASH)
             .unwrap()
-            .insert(&good.hash(), serde_json::to_vec(&altered).unwrap().as_slice())
+            .insert(&good.hash(), encode_block(&altered).as_slice())
             .unwrap();
         w.commit().unwrap();
 
@@ -4884,5 +5011,186 @@ mod tests {
         assert!(!storage.is_known_invalid(&good.hash()).unwrap());
         storage.accept_block(&good).unwrap();
         assert_eq!(storage.tip().unwrap().unwrap().hash, good.hash());
+    }
+
+    /// Turn the store into what versions up to 0.1.11 wrote: the old tables, a full JSON
+    /// copy of each active block under its height, and no format marker.
+    fn rewrite_in_old_format(storage: &ChainStorage) {
+        fn rewrite<const N: usize>(
+            w: &WriteTransaction,
+            new: TableDefinition<&'static [u8; N], &'static [u8]>,
+            old: TableDefinition<&'static [u8; N], &'static [u8]>,
+            to_json: impl Fn(&[u8]) -> Vec<u8>,
+        ) {
+            {
+                let new = w.open_table(new).unwrap();
+                let mut old = w.open_table(old).unwrap();
+                for entry in new.iter().unwrap() {
+                    let (k, v) = entry.unwrap();
+                    old.insert(k.value(), to_json(v.value()).as_slice()).unwrap();
+                }
+            }
+            w.delete_table(new).unwrap();
+        }
+        let tip = storage.tip().unwrap().unwrap();
+        let active: Vec<Block> = (0..=tip.height)
+            .map(|h| storage.get_block_by_height(h).unwrap().unwrap())
+            .collect();
+        let w = storage.db.begin_write().unwrap();
+        {
+            let mut by_height = w.open_table(old_format::BLOCKS_BY_HEIGHT).unwrap();
+            for b in &active {
+                let json = serde_json::to_vec(b).unwrap();
+                by_height.insert(b.header.height, json.as_slice()).unwrap();
+            }
+        }
+        w.delete_table(BLOCKS_BY_HEIGHT).unwrap();
+        rewrite(&w, BLOCKS_BY_HASH, old_format::BLOCKS_BY_HASH, |v| {
+            serde_json::to_vec(&decode_block(v).unwrap()).unwrap()
+        });
+        rewrite(&w, BLOCK_UNDO, old_format::BLOCK_UNDO, |v| {
+            serde_json::to_vec(&decode_undo(v).unwrap()).unwrap()
+        });
+        rewrite(&w, UTXOS, old_format::UTXOS, |v| {
+            serde_json::to_vec(&decode_output(v).unwrap()).unwrap()
+        });
+        w.open_table(CHAIN_META).unwrap().remove(META_STORAGE_FORMAT).unwrap();
+        w.commit().unwrap();
+    }
+
+    /// Every record of the tables whose format changed, plus the metadata.
+    type Records = Vec<(Vec<u8>, Vec<u8>)>;
+    fn dump(storage: &ChainStorage) -> Vec<Records> {
+        fn table<K: redb::Key + 'static, V: redb::Value + 'static>(
+            r: &redb::ReadTransaction,
+            def: TableDefinition<K, V>,
+        ) -> Records {
+            let t = r.open_table(def).unwrap();
+            let rows = t.iter().unwrap().map(|e| {
+                let (k, v) = e.unwrap();
+                let key = K::as_bytes(&k.value()).as_ref().to_vec();
+                let value = V::as_bytes(&v.value()).as_ref().to_vec();
+                (key, value)
+            });
+            rows.collect()
+        }
+        let r = storage.db.begin_read().unwrap();
+        vec![
+            table(&r, BLOCKS_BY_HEIGHT),
+            table(&r, BLOCKS_BY_HASH),
+            table(&r, BLOCK_UNDO),
+            table(&r, UTXOS),
+            table(&r, CHAIN_META),
+        ]
+    }
+
+    /// How many tables of the old format exist.
+    fn old_tables(storage: &ChainStorage) -> usize {
+        let names = ["blocks_by_height", "blocks_by_hash", "block_undo", "utxos"];
+        let r = storage.db.begin_read().unwrap();
+        let tables = r.list_tables().unwrap();
+        tables.filter(|t| names.contains(&redb::TableHandle::name(t))).count()
+    }
+
+    /// A chain with a spend, side-chain blocks and undo data for a later reorg.
+    fn mixed_store(storage: &ChainStorage) -> (Block, Block) {
+        let addr = derive_address(b"miner");
+        let (_b2, a, b, chain_id) = race_fixture(storage, &addr);
+        storage.accept_block(&a).unwrap();
+        storage.accept_block(&b).unwrap();
+        let c = reorg_child(&b, 4, T0 + 120, vec![coinbase_to(&addr, block_subsidy(4), chain_id)]);
+        (a, c)
+    }
+
+    #[test]
+    fn old_store_converts_to_exactly_what_a_new_store_holds() {
+        let tmp = TempDb::new("format_convert");
+        let storage = ChainStorage::open(&tmp.path).unwrap();
+        let (a, c) = mixed_store(&storage);
+        let expected = dump(&storage);
+
+        rewrite_in_old_format(&storage);
+        drop(storage);
+
+        let storage = ChainStorage::open(&tmp.path).unwrap();
+        assert_eq!(dump(&storage), expected);
+        assert_eq!(old_tables(&storage), 0);
+        assert!(storage.repair_chain_state().unwrap().is_empty());
+
+        // Converted undo data and outputs really work: the heavier side chain takes over.
+        storage.accept_block(&c).unwrap();
+        assert_eq!(storage.tip().unwrap().unwrap().hash, c.hash());
+        assert!(storage.active_height_of(&a.hash()).unwrap().is_none());
+        assert_tip_loadable(&storage);
+    }
+
+    /// A conversion that cannot finish (here: one unreadable record in the last table) must
+    /// leave the old store whole, and succeed once the cause is gone.
+    #[test]
+    fn failed_conversion_changes_nothing() {
+        let tmp = TempDb::new("format_failed");
+        let storage = ChainStorage::open(&tmp.path).unwrap();
+        mixed_store(&storage);
+        let expected = dump(&storage);
+        rewrite_in_old_format(&storage);
+        let bad_key = [0xFFu8; 36];
+        let w = storage.db.begin_write().unwrap();
+        w.open_table(old_format::UTXOS).unwrap().insert(&bad_key, b"{".as_slice()).unwrap();
+        w.commit().unwrap();
+        drop(storage);
+
+        let err = ChainStorage::open(&tmp.path).err().expect("conversion fails");
+        assert!(matches!(err, StorageError::Serialization(_)));
+
+        let db = Database::open(&tmp.path).unwrap();
+        let w = db.begin_write().unwrap();
+        {
+            assert!(w.open_table(BLOCKS_BY_HASH).unwrap().iter().unwrap().next().is_none());
+            assert!(w.open_table(old_format::BLOCKS_BY_HEIGHT).unwrap().get(3).unwrap().is_some());
+            w.open_table(old_format::UTXOS).unwrap().remove(&bad_key).unwrap();
+        }
+        w.commit().unwrap();
+        drop(db);
+        assert_eq!(dump(&ChainStorage::open(&tmp.path).unwrap()), expected);
+    }
+
+    #[test]
+    fn store_from_a_newer_version_is_refused() {
+        let tmp = TempDb::new("format_newer");
+        let storage = ChainStorage::open(&tmp.path).unwrap();
+        let w = storage.db.begin_write().unwrap();
+        w.open_table(CHAIN_META)
+            .unwrap()
+            .insert(META_STORAGE_FORMAT, (STORAGE_FORMAT + 1).to_le_bytes().as_slice())
+            .unwrap();
+        w.commit().unwrap();
+        drop(storage);
+        assert!(matches!(
+            ChainStorage::open(&tmp.path),
+            Err(StorageError::UnsupportedStorageFormat { found: 3, supported: 2 })
+        ));
+    }
+
+    /// Each block is stored once, so a lost or damaged one must stop the node at startup
+    /// and must never count against the block itself.
+    #[test]
+    fn missing_or_damaged_active_block_is_our_error() {
+        let tmp = TempDb::new("format_damaged");
+        let storage = ChainStorage::open(&tmp.path).unwrap();
+        let (a, _) = mixed_store(&storage);
+        for damage in [Some([1u8, 2, 3].as_slice()), None] {
+            let w = storage.db.begin_write().unwrap();
+            {
+                let mut by_hash = w.open_table(BLOCKS_BY_HASH).unwrap();
+                match damage {
+                    Some(bytes) => by_hash.insert(&a.hash(), bytes).unwrap(),
+                    None => by_hash.remove(&a.hash()).unwrap(),
+                };
+            }
+            w.commit().unwrap();
+            let err = storage.repair_chain_state().unwrap_err();
+            assert!(!err.is_block_invalid(), "{err}");
+            assert!(storage.get_block_by_height(a.header.height).is_err());
+        }
     }
 }

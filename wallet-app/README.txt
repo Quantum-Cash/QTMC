@@ -65,8 +65,8 @@ What it does on your computer
 Check the download
 ------------------
 Compare the result with SHA256SUMS.txt from the download page:
-    Windows (PowerShell):  Get-FileHash QTMC-Wallet-0.1.2-windows.zip
-    Mac (Terminal):        shasum -a 256 QTMC-Wallet-0.1.2-macos.zip
-    Linux:                 sha256sum QTMC-Wallet-0.1.2-linux.tar.gz
+    Windows (PowerShell):  Get-FileHash QTMC-Wallet-0.1.3-windows.zip
+    Mac (Terminal):        shasum -a 256 QTMC-Wallet-0.1.3-macos.zip
+    Linux:                 sha256sum QTMC-Wallet-0.1.3-linux.tar.gz
 
 The licences are in LICENSE.txt and THIRD-PARTY-LICENSES.txt.
