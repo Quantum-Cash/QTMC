@@ -63,6 +63,9 @@ pub fn default_data_dir() -> Option<PathBuf> {
     if cfg!(windows) {
         return var("LOCALAPPDATA").map(|d| d.join("QTMC Wallet"));
     }
+    if cfg!(target_os = "macos") {
+        return var("HOME").map(|h| h.join("Library/Application Support/QTMC Wallet"));
+    }
     var("XDG_DATA_HOME")
         .filter(|d| d.is_absolute())
         .or_else(|| var("HOME").map(|h| h.join(".local/share")))

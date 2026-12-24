@@ -413,6 +413,9 @@ impl Peer {
     /// Set the socket timeouts and wrap a connected stream. The read timeout is shorter
     /// than the handshake deadline, so the deadline fires on a silent peer.
     fn new(stream: TcpStream, kind: PeerKind) -> std::io::Result<Self> {
+        // On macOS and BSD an accepted socket inherits non-blocking mode from the
+        // listener, and then the timeouts below have no effect.
+        stream.set_nonblocking(false)?;
         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(PEER_IO_TIMEOUT_SECS)));
         let write_stream = stream.try_clone()?;

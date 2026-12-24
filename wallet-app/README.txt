@@ -13,6 +13,17 @@ The program is not signed with a paid certificate, so Windows may say
 "Windows protected your PC". Check the SHA-256 checksum first (see below).
 Then choose "More info" and "Run anyway".
 
+Start on a Mac (macOS 11 or newer, Apple chip or Intel)
+-------------------------------------------------------
+Unpack the zip file and move "QTMC Wallet" to the Applications folder.
+The app is not signed with a paid certificate, so macOS stops it the first
+time you open it. Check the SHA-256 checksum first (see below). Then:
+    1. Open "QTMC Wallet" once and close the warning with "Done".
+    2. Open System Settings, then "Privacy & Security".
+    3. Scroll down to the line about "QTMC Wallet" and choose "Open Anyway".
+You only do this once. On macOS 14 and older you can instead hold the
+Control key, click the app and choose "Open".
+
 Start on Linux (64-bit, glibc 2.31 or newer, with a desktop)
 ------------------------------------------------------------
     tar xzf QTMC-Wallet-*-linux.tar.gz
@@ -45,6 +56,7 @@ What it does on your computer
 - It does not mine, collects no statistics and does not update itself.
 - Files are kept in
       Windows:  %LOCALAPPDATA%\QTMC Wallet
+      Mac:      ~/Library/Application Support/QTMC Wallet
       Linux:    ~/.local/share/qtmc-wallet
   Wallet files created by the app are in the "wallets" folder there.
   Do not delete that folder before you have a backup.
@@ -53,7 +65,8 @@ What it does on your computer
 Check the download
 ------------------
 Compare the result with SHA256SUMS.txt from the download page:
-    Windows (PowerShell):  Get-FileHash QTMC-Wallet-0.1.1-windows.zip
-    Linux:                 sha256sum QTMC-Wallet-0.1.1-linux.tar.gz
+    Windows (PowerShell):  Get-FileHash QTMC-Wallet-0.1.2-windows.zip
+    Mac (Terminal):        shasum -a 256 QTMC-Wallet-0.1.2-macos.zip
+    Linux:                 sha256sum QTMC-Wallet-0.1.2-linux.tar.gz
 
 The licences are in LICENSE.txt and THIRD-PARTY-LICENSES.txt.

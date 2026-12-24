@@ -1,6 +1,6 @@
 # QTMC Wallet
 
-Desktop wallet for Quantum Cash on Windows and Linux. It creates and opens wallet files, sends and
+Desktop wallet for Quantum Cash on Windows, macOS and Linux. It creates and opens wallet files, sends and
 receives coins, lists the payments of a wallet, and searches transactions, addresses and blocks.
 
 ## How it works
@@ -28,6 +28,7 @@ receives coins, lists the payments of a wallet, and searches transactions, addre
 cargo test                 # includes a test against a mining node on this computer
 cargo run --release
 ./package.sh               # Windows zip, Linux tar.gz and checksums in dist/
+./package-macos.sh         # on a Mac: one app for Apple chips and Intel, as a zip in dist/
 ```
 On Linux, building needs a C compiler. Try it on a local test network with
 `--devnet --peer 127.0.0.1:<port> --data-dir <folder>`; the folder needs a copy of that network's

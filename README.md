@@ -16,7 +16,7 @@ Full protocol rules are in [PROTOCOL.md](PROTOCOL.md).
 
 ## What's in this repository
 
-**Just want a wallet?** Download the [desktop wallet](#desktop-wallet-windows-and-linux) for Windows or Linux.
+**Just want a wallet?** Download the [desktop wallet](#desktop-wallet-windows-mac-and-linux) for Windows, Mac or Linux.
 
 The main Rust crate builds three programs, and `wallet-app/` holds the desktop wallet:
 
@@ -79,8 +79,13 @@ Use one or more as `--peer`. More seeds will be added here as the network grows.
 
 ### Upgrading
 
+**v0.1.11 (optional).** Adds the Mac version of the desktop wallet. Also fixes nodes that run directly
+on macOS or BSD, without Docker: read timeouts on incoming connections had no effect. Nodes on Linux,
+Windows and in Docker need no update. No consensus rule, block, transaction or P2P message format
+changed.
+
 **v0.1.10 (recommended for public seeds; optional for others).** Adds the
-[desktop wallet](#desktop-wallet-windows-and-linux). A node now accepts up to 100 wallet apps in
+[desktop wallet](#desktop-wallet-windows-mac-and-linux). A node now accepts up to 100 wallet apps in
 addition to 32 other nodes, so wallets can't use up the places for miners. Also fixes nodes that run
 directly on Windows, without Docker: they dropped an outgoing connection after 2 quiet seconds and
 reconnected again and again. No consensus rule, block, transaction or P2P message format changed:
@@ -180,13 +185,14 @@ Add `--mine <your qtmc1… address>` to the node command. Block rewards (current
 
 The miner uses all CPU threads but one. Add `--mine-threads <N>` to use fewer (cooler, quieter, less power) or more. In Docker, a CPU limit such as `docker run --cpus 4` lowers the default too. A new node syncs first and then starts mining; once a minute the log shows your speed, for example `miner: 10.50 MH/s on 3 thread(s)`.
 
-## Desktop wallet (Windows and Linux)
+## Desktop wallet (Windows, Mac and Linux)
 
 QTMC Wallet is an app with a normal window: create or open a wallet, send, receive, see your payments and mining rewards, and search transactions, addresses and blocks.
 
 **Download:** [github.com/Quantum-Cash/QTMC/releases](https://github.com/Quantum-Cash/QTMC/releases)
 
 - **Windows 10 or 11 (64-bit):** unpack the zip file and open `QTMC-Wallet.exe`. The app is not signed with a paid certificate, so Windows may show a warning. Compare the file's SHA-256 with `SHA256SUMS.txt` on the download page first, then choose "More info" and "Run anyway".
+- **Mac (macOS 11 or newer, Apple chip or Intel):** unpack the zip file and move `QTMC Wallet` to Applications. The app is not signed with a paid certificate, so macOS stops it the first time. Compare the SHA-256 first, open the app once, then go to System Settings, "Privacy & Security", and choose "Open Anyway".
 - **Linux (64-bit, glibc 2.31 or newer, with a desktop):** unpack the tar.gz file and run `./qtmc-wallet-app`.
 
 The app checks the chain itself, so the first start downloads all blocks. Your keys never leave your computer. It opens wallet files made with `qtmc-wallet`, and the other way round. It connects only to the nodes in its settings, does not mine and collects no statistics. How it works and how to build it yourself: [wallet-app/README.md](wallet-app/README.md).
